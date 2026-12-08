@@ -46,3 +46,8 @@ Thumbs.db
 backend/strix_runs/
 backend/pentagi_runs/
 backend/pentagi_data/
+
+# Local ad-hoc scratch scripts (never commit credentials)
+test_ai_production.py
+test_new_key.py
+test_openrouter.py
