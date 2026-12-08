@@ -156,3 +156,65 @@ def test_pentagi_api_endpoints_and_security_hardening(client, monkeypatch):
     with pytest.raises(HTTPException) as exc2:
         _validate_git_clone_url("http://169.254.169.254/latest/meta-data/")
     assert exc2.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_limiter_and_sse_redis_loop_isolation(tmp_path: Path):
+    import asyncio
+    from app.core.rate_limit import (
+        get_limiter_loop,
+        is_limiter_ready,
+        mark_limiter_ready,
+        reset_limiter_ready,
+    )
+    from app.core.sse_redis import is_sse_redis_enabled_for_current_loop
+    from app.services.strix_engine.run_store import StrixRunStore
+
+    foreign_loop = asyncio.new_event_loop()
+    try:
+        mark_limiter_ready(foreign_loop)
+        assert is_limiter_ready() is True
+        assert get_limiter_loop() is foreign_loop
+        # Running on pytest-asyncio's loop must NOT publish Redis SSE onto a foreign loop
+        assert is_sse_redis_enabled_for_current_loop() is False
+
+        store = StrixRunStore(runs_dir=tmp_path / "runs")
+        fstore = PentagiFlowStore(flows_dir=tmp_path / "flows")
+        store.publish_event("r1", "log", {"message": "isolated"})
+        fstore.publish_event("f1", "log", {"message": "isolated"})
+        assert len(store._bg_tasks) == 0
+        assert len(fstore._bg_tasks) == 0
+
+        await store.aclose()
+        await fstore.aclose()
+    finally:
+        reset_limiter_ready()
+        foreign_loop.close()
+
+
+def test_db_operational_error_returns_sanitized_503(client):
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import OperationalError
+    from app.db.database import get_db
+    from app.main import app
+
+    base = app
+    while not hasattr(base, "dependency_overrides") and hasattr(base, "app"):
+        base = base.app
+
+    def _broken_db():
+        raise OperationalError("SELECT 1", {}, Exception("sensitive-db-tenant.supabase.com"))
+
+    prev = base.dependency_overrides.get(get_db)
+    base.dependency_overrides[get_db] = _broken_db
+    try:
+        res = client.get("/api/v1/dashboard/stats")
+        assert res.status_code == 503
+        body = res.json()
+        assert body["detail"] == "Database service temporarily unavailable"
+        assert "supabase" not in res.text
+    finally:
+        if prev is not None:
+            base.dependency_overrides[get_db] = prev
+        else:
+            base.dependency_overrides.pop(get_db, None)

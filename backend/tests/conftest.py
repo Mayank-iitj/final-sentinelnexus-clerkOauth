@@ -44,3 +44,16 @@ def client():
     with TestClient(app) as c:
         yield c
 
+
+def pytest_sessionfinish(session, exitstatus):
+    import gc
+    from app.core.rate_limit import reset_limiter_ready
+    from app.db.database import engine
+
+    reset_limiter_ready()
+    try:
+        engine.dispose()
+    except Exception:
+        pass
+    gc.collect()
+

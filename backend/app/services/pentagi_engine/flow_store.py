@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 from loguru import logger
 
-from app.core.sse_redis import publish_sse_event
+from app.core.sse_redis import is_sse_redis_enabled_for_current_loop, publish_sse_event
 
 _DEFAULT_FLOWS_DIR = Path(
     os.environ.get(
@@ -30,6 +30,7 @@ class PentagiFlowStore:
         self._flows: Dict[str, Dict[str, Any]] = {}
         self._controls: Dict[str, Dict[str, Any]] = {}
         self._tasks: Dict[str, asyncio.Task[Any]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._events: Dict[str, List[Dict[str, Any]]] = {}
         self._subscribers: Dict[str, List[tuple[asyncio.AbstractEventLoop, asyncio.Queue[Optional[Dict[str, Any]]]]]] = {}
         self._hydrate_existing()
@@ -107,6 +108,34 @@ class PentagiFlowStore:
         with self._lock:
             self._tasks[flow_id] = task
 
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            with self._lock:
+                if self._tasks.get(flow_id) is done:
+                    self._tasks.pop(flow_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def aclose(self, timeout: float = 2.0) -> None:
+        """Drain or cancel pending flow and Redis SSE tasks bound to the closing loop."""
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        with self._lock:
+            candidates = list(self._bg_tasks) + list(self._tasks.values())
+        pending = [
+            t for t in candidates
+            if not t.done() and (current_loop is None or t.get_loop() is current_loop)
+        ]
+        if not pending:
+            return
+        _, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for t in still_pending:
+            t.cancel()
+        if still_pending:
+            await asyncio.gather(*still_pending, return_exceptions=True)
+
     def pause(self, flow_id: str) -> bool:
         with self._lock:
             ctrl = self._controls.get(flow_id)
@@ -177,8 +206,17 @@ class PentagiFlowStore:
                 pass
 
         try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(publish_sse_event(f"pentagi:flow:{flow_id}", ev))
+            if is_sse_redis_enabled_for_current_loop():
+                loop = asyncio.get_running_loop()
+                t = loop.create_task(publish_sse_event(f"pentagi:flow:{flow_id}", ev))
+                with self._lock:
+                    self._bg_tasks.add(t)
+
+                def _discard_bg(done: asyncio.Task[Any]) -> None:
+                    with self._lock:
+                        self._bg_tasks.discard(done)
+
+                t.add_done_callback(_discard_bg)
         except RuntimeError:
             pass
 

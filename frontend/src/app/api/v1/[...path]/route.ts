@@ -93,13 +93,22 @@ async function proxy(
     return errorResponse("Invalid backend URL", 500);
   }
 
-  // Forward safe headers only — drop host and content-length.
+  // Forward safe headers only — drop host, content-length, and accept-encoding
+  // so Node fetch never mismatches upstream compression headers with a decompressed body.
   const forwardHeaders = new Headers();
   request.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (lower === "host" || lower === "content-length" || HOP_BY_HOP.has(lower)) return;
+    if (
+      lower === "host" ||
+      lower === "content-length" ||
+      lower === "accept-encoding" ||
+      HOP_BY_HOP.has(lower)
+    ) {
+      return;
+    }
     forwardHeaders.set(key, value);
   });
+  forwardHeaders.set("accept-encoding", "identity");
 
   // Build fetch options.
   // duplex:"half" is Node.js only — the nodejs runtime supports it.
@@ -124,17 +133,38 @@ async function proxy(
   try {
     const upstream = await fetch(backendUrl, init);
 
-    // Copy safe response headers.
+    // Copy safe response headers — MUST strip content-encoding and content-length
+    // because Node fetch() transparently decompresses gzip/br/deflate streams.
     const responseHeaders = new Headers();
     upstream.headers.forEach((value, key) => {
       const lower = key.toLowerCase();
-      if (HOP_BY_HOP.has(lower) || lower === "set-cookie") return;
+      if (
+        HOP_BY_HOP.has(lower) ||
+        lower === "set-cookie" ||
+        lower === "content-encoding" ||
+        lower === "content-length"
+      ) {
+        return;
+      }
       responseHeaders.set(key, value);
     });
 
-    // Preserve Set-Cookie (important for auth).
-    const rawSetCookie = upstream.headers.get("set-cookie");
-    if (rawSetCookie) responseHeaders.append("set-cookie", rawSetCookie);
+    // Preserve all Set-Cookie headers (important for auth).
+    const getSetCookies = (
+      upstream.headers as unknown as { getSetCookie?: () => string[] }
+    ).getSetCookie;
+    const cookies =
+      typeof getSetCookies === "function"
+        ? getSetCookies.call(upstream.headers)
+        : [];
+    if (cookies.length > 0) {
+      for (const cookie of cookies) {
+        responseHeaders.append("set-cookie", cookie);
+      }
+    } else {
+      const rawSetCookie = upstream.headers.get("set-cookie");
+      if (rawSetCookie) responseHeaders.append("set-cookie", rawSetCookie);
+    }
 
     return new Response(upstream.body, {
       status: upstream.status,

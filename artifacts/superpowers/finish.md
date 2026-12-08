@@ -29,3 +29,29 @@
 ## Follow-Ups / Operational Notes
 - If deploying with multiple Gunicorn workers in `render.yaml`, completed runs hydrate across workers from disk (`strix_runs/`), whereas live SSE streams require sticky routing or a shared Redis pub/sub layer if scaled across multiple instances.
 - If `SECURITY_SHADOW_MODE=False` in production and users submit exploit-heavy raw `source_code` snippets to `POST /api/v1/strix/runs`, consider adding `/api/v1/strix/runs` to `SECURITY_SKIP_PATHS` or keeping payloads scoped.
+
+
+---
+
+# Finish Summary: Linux CI Pytest Shutdown Segfault & API Proxy Content-Decoding Fix
+
+## Verification Commands & Results (Post-Final Edit)
+1. `cd backend; python -X faulthandler -W default -m pytest -q`:
+   - **Result:** **162 passed in 16.40s** (exit code `0`), covering all Strix, PentAGI, Enterprise Defense, Security Middleware, Health, Risk, and new loop-isolation/DB-503 regression tests.
+2. `cd frontend; npm run build`:
+   - **Result:** Exit code `0` (Next.js 15.5.15 production build succeeded, `/api/v1/[...path]` proxy built cleanly; `next.config.mjs` skips `tsc`/ESLint in build).
+3. `cd frontend; npm run lint`:
+   - **Result:** Exit code `0` (2 pre-existing warnings in `checkout/page.tsx` and `threats/deepfake/page.tsx`, 0 errors).
+
+## Summary of Changes
+- **Loop-Scoped Rate Limiter & Safe SSE Pub/Sub (`backend/app/core/rate_limit.py`, `backend/app/core/sse_redis.py`)**: Bound `mark_limiter_ready(loop)` to the active server loop, added `get_limiter_loop()` / `reset_limiter_ready()`, passed `response` properly to `RateLimiter(request, response)`, and guarded Redis SSE fanout via `is_sse_redis_enabled_for_current_loop()` plus clean `asyncio.CancelledError` and bounded `aclose()` cleanup.
+- **Background Task Tracking & Draining (`backend/app/services/strix_engine/run_store.py`, `backend/app/services/pentagi_engine/flow_store.py`)**: Tracked `_bg_tasks`, pruned finished tasks from `_tasks`/`_bg_tasks` via done callbacks, avoided allocating SSE coroutines on foreign/closed loops, and added `async def aclose(timeout=2.0)`.
+- **Deterministic Teardown (`backend/app/main.py`, `backend/alembic/env.py`, `backend/tests/conftest.py`, `backend/tests/api/v1/test_security.py`)**: Drained stores, reset `FastAPILimiter` + readiness flags, closed Redis clients, and disposed `engine.dispose()` / Alembic `connectable.dispose()` cleanly before `Py_FinalizeEx()`. Added `pytest_sessionfinish` (`engine.dispose()` + `gc.collect()`).
+- **Next.js Proxy Content Decoding & DB 503 Sanitization (`frontend/src/app/api/v1/[...path]/route.ts`, `backend/app/main.py`)**: Stopped forwarding `accept-encoding` (`identity`) and stripped `content-encoding`, `content-length`, and hop-by-hop headers from upstream responses (eliminating `net::ERR_CONTENT_DECODING_FAILED`); preserved all `Set-Cookie` headers; added sanitized `503` handler for `sqlalchemy.exc.OperationalError`.
+- **CI Config & Regression Tests (`backend/pytest.ini`, `.github/workflows/ci.yml`, `backend/tests/test_pentagi_and_security.py`)**: Set `asyncio_default_fixture_loop_scope = function`, enabled `PYTHONFAULTHANDLER=1` + `python -X faulthandler -m pytest -q`, and added loop-isolation + DB 503 tests.
+
+## Review Pass (Blocker / Major / Minor / Nit)
+- **Blocker:** None in repo code. Live Render deployment (`/health` 503 `db: error`, `/dashboard/stats` OperationalError) currently points to an external Supabase tenant/pooler (`postgres.pqdvrprmtjgsmgoacixc`) that returns `FATAL: (ENOTFOUND)` — must be updated in Render dashboard env vars (`DATABASE_URL`, `REDIS_URL`, `ENV=production`).
+- **Major:** `balanced-calf-92.clerk... 403` originates from Clerk's hosted dev Frontend API (`*.clerk.accounts.dev`); ensure Vercel `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` / Render `CLERK_*` match an active Clerk instance allowed on your deployed domain.
+- **Minor:** Linux Python 3.11 + live Postgres/Redis teardown behavior cannot be natively executed inside Windows; verified locally with loop-isolation tests and hardened CI with `python -X faulthandler` so GitHub Actions confirms Linux runtime behavior on push.
+- **Nit:** `dash` / `pytest-asyncio` internal site-package Python 3.14 deprecation notices remain inside external packages.

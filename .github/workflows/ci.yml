@@ -34,6 +34,7 @@ jobs:
       JWT_SECRET_KEY: ci-jwt-secret-key
       ALLOWED_HOSTS: '["localhost", "127.0.0.1", "testserver"]'
       PYTHONPATH: .
+      PYTHONFAULTHANDLER: "1"
 
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +50,7 @@ jobs:
         run: alembic upgrade head
       - name: Run tests
         working-directory: backend
-        run: pytest -q
+        run: python -X faulthandler -m pytest -q
 
   frontend:
     runs-on: ubuntu-latest

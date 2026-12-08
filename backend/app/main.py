@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 import uuid
@@ -19,11 +20,12 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
+from sqlalchemy.exc import OperationalError
 
 from app.api.v1.api import api_router
 from app.middleware.security_middleware import SecurityMiddleware
 from app.core.config import get_settings
-from app.core.rate_limit import mark_limiter_ready
+from app.core.rate_limit import mark_limiter_ready, reset_limiter_ready
 from app.db.database import engine
 
 settings = get_settings()
@@ -281,9 +283,9 @@ async def _lifespan(app: FastAPI):
         await redis.ping()
         app.state.redis = redis
 
-        # Rate limiter — mark as ready only on success
+        # Rate limiter — mark as ready only on success, scoped to active loop
         await FastAPILimiter.init(redis)
-        mark_limiter_ready()
+        mark_limiter_ready(asyncio.get_running_loop())
         logger.info("Connected to Redis successfully — rate limiter active")
     except Exception as e:
         logger.warning(f"Failed to connect to Redis. Rate limiting/cache disabled. {str(e).splitlines()[0]}")
@@ -302,9 +304,34 @@ async def _lifespan(app: FastAPI):
     yield  # ── application runs ──────────────────────────────────────────────
 
     # ── Shutdown ───────────────────────────────────────────────────────────────
+    try:
+        from app.services.strix_engine.run_store import get_run_store
+        from app.services.pentagi_engine.flow_store import get_flow_store
+
+        await get_run_store().aclose()
+        await get_flow_store().aclose()
+    except Exception as drain_err:
+        logger.debug(f"Store drain on shutdown skipped: {drain_err}")
+
+    try:
+        reset_limiter_ready()
+        if getattr(FastAPILimiter, "redis", None) is not None:
+            FastAPILimiter.redis = None
+    except Exception:
+        pass
+
     redis_conn: Redis | None = getattr(app.state, "redis", None)
     if redis_conn is not None:
-        await redis_conn.aclose()
+        try:
+            await redis_conn.aclose()
+        except Exception:
+            pass
+        app.state.redis = None
+
+    try:
+        engine.dispose()
+    except Exception:
+        pass
 
 
 def create_app() -> FastAPI:
@@ -427,6 +454,14 @@ def create_app() -> FastAPI:
                     for e in exc.errors()
                 ]
             }
+        )
+
+    @app.exception_handler(OperationalError)
+    async def db_operational_exception_handler(request: Request, exc: OperationalError):
+        logger.error(f"Database connectivity error on {request.url.path}: {type(exc).__name__}")
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database service temporarily unavailable", "status_code": 503},
         )
 
     @app.exception_handler(Exception)

@@ -29,3 +29,52 @@
 - Added typed Strix API methods to `frontend/src/lib/api.ts`.
 - Built `frontend/src/components/strix/StrixConsole.tsx` (SSE `EventSource` + polling fallback, Agent Tree, Threat Model, Coverage & Gap Auditor, Findings & Auto-Fix diff viewer, SARIF/Markdown downloads) and embedded it in `frontend/src/app/cyberpentest/page.tsx`.
 - Added `pyyaml>=6.0` and `jinja2>=3.1.0` to `backend/requirements.txt`.
+
+
+## CI Segfault & Proxy Fix — Step 1: Loop-Scoped Rate Limiter & Safe SSE Redis Pub/Sub
+- **Files changed:** `backend/app/core/rate_limit.py`, `backend/app/core/sse_redis.py`
+- **What changed:**
+  - Added `_limiter_loop` tracking, `get_limiter_loop()`, and `reset_limiter_ready()` in `rate_limit.py`; scoped `FastAPILimiter` delegation to the matching active event loop and passed `response` properly (`await limiter(request, response)`).
+  - Guarded `sse_redis.py` with `is_sse_redis_enabled_for_current_loop()` and safe `asyncio.CancelledError` + bounded `aclose()` cleanup.
+- **Verification:** `cd backend; python -m pytest tests/test_pentagi_and_security.py tests/test_enterprise_defense.py -q`
+- **Result:** Pass (`8 passed in 15.44s`, exit code 0).
+
+
+## CI Segfault & Proxy Fix — Step 2: Background Task Tracking & Drain
+- **Files changed:** `backend/app/services/strix_engine/run_store.py`, `backend/app/services/pentagi_engine/flow_store.py`
+- **What changed:**
+  - Added strong-referenced `self._bg_tasks` tracking and automatic task completion cleanup callbacks on `_tasks` and `_bg_tasks`.
+  - Guarded `publish_event()` with `is_sse_redis_enabled_for_current_loop()` so un-awaited Redis SSE coroutines are never allocated on foreign or closed loops.
+  - Added `async def aclose(timeout=2.0)` to drain or cancel pending tasks bound to closing loops.
+- **Verification:** `cd backend; python -m pytest tests/test_strix_orchestrator.py tests/test_strix_api.py tests/test_pentagi_and_security.py -q`
+- **Result:** Pass (`10 passed in 18.60s`, exit code 0).
+
+
+## CI Segfault & Proxy Fix — Step 3: Deterministic Lifespan & Test Teardown
+- **Files changed:** `backend/app/main.py`, `backend/alembic/env.py`, `backend/tests/api/v1/test_security.py`, `backend/tests/conftest.py`
+- **What changed:**
+  - Updated `_lifespan` to bind `mark_limiter_ready(asyncio.get_running_loop())`, drain Strix/PentAGI stores via `aclose()`, reset `FastAPILimiter` + `_limiter_ready`, close `app.state.redis`, and dispose `engine.dispose()`.
+  - Disposed `connectable` in `alembic/env.py`, wrapped `TestClient` with `with` in `tests/api/v1/test_security.py`, and added `pytest_sessionfinish` (`engine.dispose()` + `gc.collect()`) in `conftest.py`.
+- **Verification:** `cd backend; python -m pytest tests/api/v1/test_security.py tests/test_health.py tests/test_enterprise_defense.py tests/test_security_middleware.py -q`
+- **Result:** Pass (`139 passed in 18.13s`, exit code 0).
+
+
+## CI Segfault & Proxy Fix — Step 4: Next.js API Proxy & Backend DB 503 Handler
+- **Files changed:** `frontend/src/app/api/v1/[...path]/route.ts`, `backend/app/main.py`
+- **What changed:**
+  - Configured the Next.js API proxy to force `accept-encoding: identity` on forwarded requests, strip `content-encoding` / `content-length` from upstream responses (eliminating `net::ERR_CONTENT_DECODING_FAILED`), and preserve all `Set-Cookie` headers via `getSetCookie()`.
+  - Added a dedicated `sqlalchemy.exc.OperationalError` handler returning HTTP `503` (`{"detail": "Database service temporarily unavailable", "status_code": 503}`) so unreachable DB errors do not leak raw DSN/tenant details.
+- **Verification:** `cd frontend; npm run build`
+- **Result:** Pass (exit code 0, `/api/v1/[...path]` built cleanly).
+
+
+## CI Segfault & Proxy Fix — Step 5: Pytest Config, CI Faulthandler & Regression Tests
+- **Files changed:** `backend/pytest.ini`, `.github/workflows/ci.yml`, `backend/tests/test_pentagi_and_security.py`
+- **What changed:**
+  - Set `asyncio_default_fixture_loop_scope = function` in `backend/pytest.ini` to eliminate `pytest-asyncio` deprecation warning.
+  - Enabled `PYTHONFAULTHANDLER: "1"` and `python -X faulthandler -m pytest -q` in `.github/workflows/ci.yml`.
+  - Added `test_limiter_and_sse_redis_loop_isolation` and `test_db_operational_error_returns_sanitized_503` in `backend/tests/test_pentagi_and_security.py`.
+- **Verification:**
+  - `cd backend; python -X faulthandler -W default -m pytest -q` -> **162 passed in 16.40s** (exit code 0, zero repo warnings).
+  - `cd frontend; npm run lint` -> **exit code 0**.
+  - `cd frontend; npm run build` -> **exit code 0**.

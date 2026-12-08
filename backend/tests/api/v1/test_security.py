@@ -23,7 +23,8 @@ app.dependency_overrides[get_current_active_user] = override_get_current_active_
 
 @pytest.fixture
 def client():
-    return TestClient(app)
+    with TestClient(app) as c:
+        yield c
 
 
 def test_security_telemetry_no_redis(client):

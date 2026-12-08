@@ -7,28 +7,47 @@ or in tests — so rate limiting is NEVER a silent no-op.
 """
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from collections import OrderedDict, deque
-from typing import Callable, Deque
+from typing import Callable, Deque, Optional
 
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException, Request, Response, status
 
 from app.core.config import get_settings
 
 _limiter_ready: bool = False
+_limiter_loop: Optional[asyncio.AbstractEventLoop] = None
 _mem_lock = threading.Lock()
 _mem_buckets: "OrderedDict[str, Deque[float]]" = OrderedDict()
 _MAX_BUCKETS = 10_000
 
 
-def mark_limiter_ready() -> None:
-    global _limiter_ready
+def mark_limiter_ready(loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+    global _limiter_ready, _limiter_loop
     _limiter_ready = True
+    if loop is not None:
+        _limiter_loop = loop
+        return
+    try:
+        _limiter_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _limiter_loop = None
+
+
+def reset_limiter_ready() -> None:
+    global _limiter_ready, _limiter_loop
+    _limiter_ready = False
+    _limiter_loop = None
 
 
 def is_limiter_ready() -> bool:
     return _limiter_ready
+
+
+def get_limiter_loop() -> Optional[asyncio.AbstractEventLoop]:
+    return _limiter_loop
 
 
 def _client_ip(request: Request) -> str:
@@ -66,20 +85,31 @@ def check_memory_rate_limit(key: str, *, times: int, seconds: int) -> tuple[bool
 def safe_rate_limiter(*, times: int = 10, seconds: int = 60, scope_key: str = "") -> Callable:
     """
     Returns a FastAPI-compatible dependency callable enforcing rate limits across
-    Redis (when initialized) with automatic in-memory sliding-window fallback.
+    Redis (when initialized on the active loop) with automatic in-memory fallback.
     """
 
-    async def _dependency(request: Request) -> None:
+    async def _dependency(request: Request, response: Response) -> None:
         settings = get_settings()
         if not settings.RATE_LIMIT_ENABLED:
             return None
 
+        use_redis = False
         if _limiter_ready:
+            try:
+                running_loop = asyncio.get_running_loop()
+                use_redis = (
+                    not running_loop.is_closed()
+                    and (_limiter_loop is None or running_loop is _limiter_loop)
+                )
+            except RuntimeError:
+                use_redis = False
+
+        if use_redis:
             try:
                 from fastapi_limiter.depends import RateLimiter
 
                 limiter = RateLimiter(times=times, seconds=seconds)
-                return await limiter(request)
+                return await limiter(request, response)
             except HTTPException:
                 raise
             except Exception:
