@@ -78,3 +78,32 @@
   - `cd backend; python -X faulthandler -W default -m pytest -q` -> **162 passed in 16.40s** (exit code 0, zero repo warnings).
   - `cd frontend; npm run lint` -> **exit code 0**.
   - `cd frontend; npm run build` -> **exit code 0**.
+
+
+## MongoDB Migration — Step 1: Core MongoDB Manager, Watchdog & Realtime Bus
+- **Files changed:** `backend/requirements.txt`, `backend/app/core/config.py`, `backend/app/db/mongo.py`, `backend/app/db/realtime.py`, `backend/app/db/database.py`
+- **What changed:**
+  - Replaced `SQLAlchemy`/`psycopg2-binary`/`alembic` with `pymongo==4.10.1`, `dnspython>=2.6.1`, and `mongomock==4.3.0`.
+  - Added `MONGODB_URI`, `MONGODB_DB_NAME`, and `active_mongo_uri` in `Settings`.
+  - Built `MongoConnectionManager` with pooled `MongoClient`, automatic index bootstrap across all 13 collections, and a daemon keepalive/reconnect watchdog.
+  - Built `RealtimeMongoBus` supporting in-process/Redis SSE push and optional replica-set Change Streams.
+- **Verification:** `python -c "from app.db.database import get_db_handle; ..."`
+- **Result:** Pass (`connected: True`, `indexes_ensured: True`).
+
+
+## MongoDB Migration — Step 2: Document Models & Repositories
+- **Files changed:** `backend/app/models/_base.py`, `backend/app/models/__init__.py`, `backend/app/models/{user,project,scan,alert,report,payment,governance,threat}.py`, `backend/app/db/repositories.py`
+- **What changed:**
+  - Converted all 13 ORM models across 8 files to Pydantic `MongoDoc` schemas with UTC datetime normalization and `_id`-free serialization.
+  - Added typed PyMongo repository CRUD helpers in `repositories.py`.
+- **Verification:** `python -c "... insert_doc ... find_one_doc ... count_docs ..."`
+- **Result:** Pass (`STEP2_OK 1`).
+
+
+## MongoDB Migration — Step 3: Auth, Users, Scans, Projects, Dashboard, Notifications & Reports
+- **Files changed:** `deps.py`, `auth.py`, `user_service.py`, `oauth.py`, `demo_seeder.py`, `notification_service.py`, `notifications.py`, `dashboard.py`, `projects.py`, `scans.py`, `reports.py`
+- **What changed:**
+  - Migrated all user/OAuth/Clerk webhook, dashboard stats, project CRUD/webhook/upload, scan dispatch/stats, and PDF/SARIF report workflows to MongoDB repositories (`get_db`, `get_db_handle`).
+  - Wired `create_alerts_from_scan` and `mark_all_read` into `realtime_bus` and added `GET /api/v1/notifications/stream` SSE.
+- **Verification:** `python -c "... seed_demo_account ... dashboard_stats ... get_unread_count ..."`
+- **Result:** Pass (`STEP3_OK 3 {'unread': 2}`).

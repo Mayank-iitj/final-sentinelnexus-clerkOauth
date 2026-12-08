@@ -5,21 +5,23 @@ from datetime import timedelta
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from jose import JWTError
+from pymongo.database import Database
 from redis.asyncio import Redis
-from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_user_optional
 from app.core.config import get_settings
 from app.core.rate_limit import safe_rate_limiter
 from app.core.security import create_access_token, create_refresh_token, decode_token
 from app.db.database import get_db
-from app.schemas.token import TokenResponse
-from app.services.redis_store import RefreshTokenStore, new_jti
-from app.services.demo_seeder import seed_demo_account
+from app.db.repositories import find_one_doc, insert_doc, update_one_doc
 from app.models.user import User
+from app.schemas.token import TokenResponse
+from app.services.demo_seeder import seed_demo_account
+from app.services.redis_store import RefreshTokenStore, new_jti
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 settings = get_settings()
+
 
 def get_redis(request: Request) -> Redis | None:
     return getattr(request.app.state, "redis", None)
@@ -62,41 +64,27 @@ def register_disabled():
 @router.post("/demo", response_model=TokenResponse)
 async def demo_login(
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     redis: Redis | None = Depends(get_redis),
     _rl=Depends(safe_rate_limiter(times=5, seconds=60)),
 ):
-    """
-    Generates a temporary Demo guest user, seeds the account with mock data,
-    and returns auth tokens so the frontend can initiate a real session.
-    """
-    if redis is None:
-        pass # Allow demo login even without Redis, NextAuth only needs access_token
-
     import uuid
+
     demo_id = str(uuid.uuid4())
-    
-    # 1. Create User
     user = User(
         id=demo_id,
         email=f"demo_guest_{demo_id[:8]}@sentinelnexus.demo",
         username=f"demo_user_{demo_id[:8]}",
         full_name="Demo Guest",
         hashed_password="demo_no_login_allowed",
-        is_active=True
+        is_active=True,
     )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    # 2. Seed data
+    insert_doc(db, "users", user)
     seed_demo_account(db, demo_id)
 
-    # 3. Create tokens
     refresh_jti = new_jti()
     if redis is not None:
         store = RefreshTokenStore(redis)
-        from datetime import timedelta
         await store.allow(
             user_id=demo_id,
             jti=refresh_jti,
@@ -104,7 +92,7 @@ async def demo_login(
         )
 
     access = create_access_token({"sub": demo_id})
-    refresh = create_refresh_token({"sub": demo_id, "jti": refresh_jti})
+    refresh_tok = create_refresh_token({"sub": demo_id, "jti": refresh_jti})
 
     resp = JSONResponse({"access_token": access, "token_type": "bearer"})
     _set_auth_cookies(resp, request, user_id=demo_id, refresh_jti=refresh_jti)
@@ -120,15 +108,12 @@ async def refresh(
 ):
     if not refresh_token:
         raise HTTPException(status_code=401, detail="Missing refresh token")
-
     if redis is None:
         raise HTTPException(status_code=503, detail="Token refresh unavailable (Redis offline)")
 
     try:
         payload = decode_token(refresh_token)
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Invalid refresh token")
-    except Exception:
+    except (JWTError, Exception):
         raise HTTPException(status_code=401, detail="Invalid refresh token")
 
     if payload.get("type") != "refresh":
@@ -143,7 +128,6 @@ async def refresh(
     if not await store.is_allowed(user_id=user_id, jti=jti):
         raise HTTPException(status_code=401, detail="Refresh token revoked")
 
-    # Rotate refresh token
     await store.revoke(user_id=user_id, jti=jti)
     new_refresh_jti = new_jti()
     await store.allow(
@@ -170,23 +154,20 @@ async def logout(request: Request):
     return resp
 
 
-
-
 @router.get("/me")
 async def me(
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_user_optional),
 ):
-    """Returns basic profile for the currently authenticated user."""
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     return {
-        "id":             user.id,
-        "email":          user.email,
-        "username":       user.username,
-        "full_name":      user.full_name,
-        "avatar_url":     user.avatar_url,
+        "id": user.id,
+        "email": user.email,
+        "username": user.username,
+        "full_name": user.full_name,
+        "avatar_url": user.avatar_url,
         "oauth_provider": user.oauth_provider,
     }
 
@@ -194,23 +175,17 @@ async def me(
 @router.post("/clerk/webhook")
 async def clerk_webhook(
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
-    """
-    Webhook endpoint for Clerk user events (user.created, user.updated, user.deleted).
-    Syncs user data from Clerk to our database with signature verification.
-    """
     from loguru import logger
     from svix.webhooks import Webhook, WebhookVerificationError
-    
-    # 1. Verify webhook signature
+
     if settings.CLERK_WEBHOOK_SECRET:
         svix_id = request.headers.get("svix-id")
         svix_timestamp = request.headers.get("svix-timestamp")
         svix_signature = request.headers.get("svix-signature")
 
         if not svix_id or not svix_timestamp or not svix_signature:
-            logger.warning("Missing svix headers in Clerk webhook")
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing svix headers")
 
         payload = await request.body()
@@ -222,7 +197,6 @@ async def clerk_webhook(
                 "svix-signature": svix_signature,
             })
         except WebhookVerificationError:
-            logger.warning("Invalid svix signature in Clerk webhook")
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid signature")
     else:
         logger.warning("CLERK_WEBHOOK_SECRET not set – skipping verification")
@@ -231,87 +205,64 @@ async def clerk_webhook(
         body = await request.json()
         event_type = body.get("type")
         data = body.get("data", {})
-        
+
         clerk_id = data.get("id")
         email = data.get("email_addresses", [{}])[0].get("email_address") if data.get("email_addresses") else None
         first_name = data.get("first_name", "")
         last_name = data.get("last_name", "")
         image_url = data.get("image_url")
-        
+
         if not email or not clerk_id:
-            logger.warning(f"Clerk webhook missing email or clerk_id: {data}")
             return {"status": "error", "detail": "Missing email or clerk_id"}
-        
+
+        email_norm = str(email).strip().lower()
+
         if event_type == "user.created":
-            # Check if user already exists
-            existing_user = db.query(User).filter(
-                User.oauth_provider_id == clerk_id,
-                User.oauth_provider == "clerk"
-            ).first()
-            
+            existing_user = find_one_doc(db, "users", User, {"oauth_provider_id": clerk_id, "oauth_provider": "clerk"})
             if existing_user:
-                logger.info(f"User {clerk_id} already exists, skipping creation")
                 return {"status": "ok", "action": "skipped"}
-            
-            # Create new user
-            username_base = email.split("@")[0]
+
+            username_base = email_norm.split("@")[0]
             username = username_base
             counter = 1
-            while db.query(User).filter(User.username == username).first():
+            while db["users"].find_one({"username": username}, {"_id": 1}) is not None:
                 username = f"{username_base}_{counter}"
                 counter += 1
-            
+
             user = User(
-                email=email,
+                email=email_norm,
                 username=username,
-                full_name=f"{first_name} {last_name}".strip() or email.split("@")[0],
+                full_name=f"{first_name} {last_name}".strip() or username_base,
                 hashed_password="!clerk-oauth-only",
                 oauth_provider="clerk",
                 oauth_provider_id=clerk_id,
                 avatar_url=image_url,
-                is_active=True
+                is_active=True,
             )
-            db.add(user)
-            db.commit()
-            logger.info(f"Created user {email} from Clerk webhook")
+            insert_doc(db, "users", user)
             return {"status": "ok", "action": "created", "user_id": user.id}
-        
+
         elif event_type == "user.updated":
-            user = db.query(User).filter(
-                User.oauth_provider_id == clerk_id,
-                User.oauth_provider == "clerk"
-            ).first()
-            
+            user = find_one_doc(db, "users", User, {"oauth_provider_id": clerk_id, "oauth_provider": "clerk"})
             if user:
-                user.email = email
-                user.full_name = f"{first_name} {last_name}".strip() or user.full_name
-                user.avatar_url = image_url or user.avatar_url
-                db.commit()
-                logger.info(f"Updated user {email} from Clerk webhook")
+                updates = {"email": email_norm}
+                full = f"{first_name} {last_name}".strip()
+                if full:
+                    updates["full_name"] = full
+                if image_url:
+                    updates["avatar_url"] = image_url
+                update_one_doc(db, "users", {"id": user.id}, updates)
                 return {"status": "ok", "action": "updated"}
-            
-            logger.warning(f"Clerk user {clerk_id} not found for update event")
             return {"status": "ok", "action": "not_found"}
-        
+
         elif event_type == "user.deleted":
-            user = db.query(User).filter(
-                User.oauth_provider_id == clerk_id,
-                User.oauth_provider == "clerk"
-            ).first()
-            
+            user = find_one_doc(db, "users", User, {"oauth_provider_id": clerk_id, "oauth_provider": "clerk"})
             if user:
-                user.is_active = False
-                db.commit()
-                logger.info(f"Deactivated user {email} from Clerk webhook")
+                update_one_doc(db, "users", {"id": user.id}, {"is_active": False})
                 return {"status": "ok", "action": "deactivated"}
-            
             return {"status": "ok", "action": "not_found"}
-        
-        else:
-            logger.warning(f"Unhandled Clerk webhook event: {event_type}")
-            return {"status": "ok", "action": "unhandled"}
-    
+
+        return {"status": "ok", "action": "unhandled"}
     except Exception as e:
-        from loguru import logger
         logger.error(f"Clerk webhook error: {e}", exc_info=True)
         return {"status": "error", "detail": str(e)}

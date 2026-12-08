@@ -87,3 +87,16 @@ async def security_telemetry(
         "banned_ips_list": banned_ips,
         "redis_available": True,
     }
+
+
+@router.get("/db-status", dependencies=[Depends(safe_rate_limiter(times=30, seconds=60))])
+def database_realtime_status(user=Depends(get_current_active_user)) -> Dict[str, Any]:
+    """Return live MongoDB pool, keepalive watchdog, and real-time Change Stream status."""
+    from app.db.mongo import mongo_manager
+    from app.db.realtime import realtime_bus
+
+    mongo_manager.ping()
+    return {
+        "mongodb": mongo_manager.health_status(),
+        "realtime": realtime_bus.status(),
+    }

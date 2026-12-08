@@ -1,36 +1,23 @@
 from __future__ import annotations
 
-import uuid
+from typing import Optional
 
-from sqlalchemy import Boolean, Column, Index, String
-
-from app.db.database import Base
+from app.models._base import MongoDoc
 
 
-class User(Base):
-    __tablename__ = "users"
+class User(MongoDoc):
+    email: str
+    username: str
+    full_name: Optional[str] = None
+    hashed_password: str
+    is_active: bool = True
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    email = Column(String(255), unique=True, index=True, nullable=False)
-    username = Column(String(64), unique=True, index=True, nullable=False)
-    full_name = Column(String(255), nullable=True)
-    hashed_password = Column(String(255), nullable=False)
-    is_active = Column(Boolean, default=True, nullable=False)
+    avatar_url: Optional[str] = None
 
-    # Profile
-    avatar_url = Column(String(2048), nullable=True)
+    oauth_provider: Optional[str] = None
+    oauth_provider_id: Optional[str] = None
 
-    # Primary OAuth provider
-    oauth_provider = Column(String(32), nullable=True, index=True)
-    oauth_provider_id = Column(String(255), nullable=True, index=True)
+    oauth_provider2: Optional[str] = None
+    oauth_provider_id2: Optional[str] = None
 
-    # Secondary OAuth (allows linking a second provider to the same account)
-    oauth_provider2 = Column(String(32), nullable=True)
-    oauth_provider_id2 = Column(String(255), nullable=True)
-
-    # Subscription
-    subscription_tier = Column(String(50), nullable=False, default="free")
-
-    __table_args__ = (
-        Index("uq_user_oauth", "oauth_provider", "oauth_provider_id", unique=True),
-    )
+    subscription_tier: str = "free"

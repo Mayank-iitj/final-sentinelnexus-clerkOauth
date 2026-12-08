@@ -1,24 +1,21 @@
 from __future__ import annotations
 
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime
+from typing import Any, Dict, Optional
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from pydantic import Field
 
-from app.db.database import Base
+from app.models._base import MongoDoc, utcnow
 
 
-class Project(Base):
-    __tablename__ = "projects"
-
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
-    name = Column(String(255), nullable=False)
-    description = Column(Text, nullable=True)
-    owner_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    is_archived = Column(Boolean, default=False, nullable=False)
-    risk_level = Column(String(16), nullable=False, default="low")
-    scan_count = Column(Integer, default=0, nullable=False)
-    open_finding_count = Column(Integer, default=0, nullable=False)
-    meta = Column("metadata", JSON, default=dict, nullable=False)
+class Project(MongoDoc):
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+    name: str
+    description: Optional[str] = None
+    owner_id: str
+    is_archived: bool = False
+    risk_level: str = "low"
+    scan_count: int = 0
+    open_finding_count: int = 0
+    meta: Dict[str, Any] = Field(default_factory=dict)

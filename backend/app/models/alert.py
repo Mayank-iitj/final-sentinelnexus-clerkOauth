@@ -1,34 +1,24 @@
 from __future__ import annotations
 
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime
+from typing import Any, Dict, Optional
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, JSON, String, Text
+from pydantic import Field
 
-from app.db.database import Base
+from app.models._base import MongoDoc, utcnow
 
 
-class Alert(Base):
-    __tablename__ = "alerts"
+class Alert(MongoDoc):
+    created_at: datetime = Field(default_factory=utcnow)
+    user_id: Optional[str] = None
+    scan_id: Optional[str] = None
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    alert_type: str = "code_finding"
+    severity: str = "medium"
+    cvss_score: Optional[float] = None
+    title: str
+    description: Optional[str] = None
+    link: Optional[str] = None
 
-    # Relations
-    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
-    scan_id = Column(String(36), ForeignKey("scans.id", ondelete="SET NULL"), nullable=True, index=True)
-
-    # Content
-    alert_type = Column(String(32), nullable=False, default="code_finding")  # code_finding|prompt_injection|pii|system|compliance
-    severity = Column(String(16), nullable=False, default="medium")          # low|medium|high|critical
-    cvss_score = Column(Float, nullable=True)
-    title = Column(String(255), nullable=False)
-    description = Column(Text, nullable=True)            # Human-readable detail message
-    link = Column(String(1024), nullable=True)   # Deep link e.g. /scans/<id>
-
-    # State
-    is_read = Column(Boolean, default=False, nullable=False)
-
-    # Extra structured data
-    meta = Column("metadata", JSON, default=dict, nullable=False)
-
+    is_read: bool = False
+    meta: Dict[str, Any] = Field(default_factory=dict)

@@ -1,38 +1,42 @@
-"""
-Notification Service
-======================
-Automatically creates Alert records in the database when scan findings
-include high or critical severity vulnerabilities.
-
-Real DB persistence. No mock data.
-"""
+"""Notification Service (MongoDB + Real-Time SSE Broadcast)."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
+from app.db.realtime import realtime_bus
+from app.db.repositories import count_docs, insert_many_docs, update_many_docs
 from app.models.alert import Alert
-
 
 _SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "none": 0}
 
 
 def create_alerts_from_scan(
-    db: Session,
+    db: Database,
     *,
     scan_id: str,
     user_id: str,
     target: str,
     findings: List[Dict[str, Any]],
-    threshold_severity: str = "high",  # Only notify for >= this severity
+    threshold_severity: str = "high",
 ) -> int:
-    """
-    Persist Alert rows for every finding at or above threshold_severity.
-    Returns the number of alerts created.
-    """
+    """Persist Alert documents for findings at or above threshold_severity and push real-time SSE."""
     threshold = _SEVERITY_ORDER.get(threshold_severity.lower(), 3)
-    created = 0
+    to_insert: List[Alert] = []
+
+    alert_type_map = {
+        "prompt_injection": "prompt_injection",
+        "jailbreak_attempt": "prompt_injection",
+        "pii_exfiltration_attempt": "prompt_injection",
+        "system_prompt_leakage": "prompt_injection",
+        "credit_card_number": "pii",
+        "social_security_number": "pii",
+        "email_address": "pii",
+        "iban_number": "pii",
+        "passport_number": "pii",
+        "phone_number": "pii",
+    }
 
     for f in findings:
         sev = f.get("severity", "low").lower()
@@ -52,61 +56,57 @@ def create_alerts_from_scan(
             f"A <b>{sev}</b> severity finding was detected in scan target "
             f"<i>{target[:120]}</i>.\n\n"
             f"Finding: {message}\n"
-            f"CVSS v3.1 Score: {cvss_score:.1f}" if cvss_score else f"Finding: {message}"
+            f"CVSS v3.1 Score: {cvss_score:.1f}"
+            if cvss_score
+            else f"Finding: {message}"
         )
 
-        alert_type_map = {
-            "prompt_injection":         "prompt_injection",
-            "jailbreak_attempt":        "prompt_injection",
-            "pii_exfiltration_attempt": "prompt_injection",
-            "system_prompt_leakage":    "prompt_injection",
-            "credit_card_number":       "pii",
-            "social_security_number":   "pii",
-            "email_address":            "pii",
-            "iban_number":              "pii",
-            "passport_number":          "pii",
-            "phone_number":             "pii",
-        }
-        alert_type = alert_type_map.get(finding_type, "code_finding")
+        to_insert.append(
+            Alert(
+                user_id=user_id,
+                scan_id=scan_id,
+                alert_type=alert_type_map.get(finding_type, "code_finding"),
+                severity=sev,
+                cvss_score=cvss_score,
+                title=title,
+                description=description if isinstance(description, str) else str(description),
+                link=f"/scans/{scan_id}",
+                is_read=False,
+                meta={
+                    "finding_type": finding_type,
+                    "cvss_vector": f.get("cvss_vector", ""),
+                    "target": target,
+                },
+            )
+        )
 
-        alert = Alert(
+    if to_insert:
+        insert_many_docs(db, "alerts", to_insert)
+        realtime_bus.publish(
+            "new_alerts",
             user_id=user_id,
-            scan_id=scan_id,
-            alert_type=alert_type,
-            severity=sev,
-            cvss_score=cvss_score,
-            title=title,
-            description=description if isinstance(description, str) else str(description),
-            link=f"/scans/{scan_id}",
-            is_read=False,
-            meta={
-                "finding_type": finding_type,
-                "cvss_vector":  f.get("cvss_vector", ""),
-                "target":       target,
+            collection="alerts",
+            data={
+                "created": len(to_insert),
+                "unread": get_unread_count(db, user_id=user_id),
+                "scan_id": scan_id,
             },
         )
-        db.add(alert)
-        created += 1
 
-    if created > 0:
-        db.commit()
-
-    return created
+    return len(to_insert)
 
 
-def get_unread_count(db: Session, *, user_id: str) -> int:
-    return db.query(Alert).filter(
-        Alert.user_id == user_id,
-        Alert.is_read == False,  # noqa: E712
-    ).count()
+def get_unread_count(db: Database, *, user_id: str) -> int:
+    return count_docs(db, "alerts", {"user_id": user_id, "is_read": False})
 
 
-def mark_all_read(db: Session, *, user_id: str) -> int:
-    """Mark all unread alerts for user as read. Returns rows updated."""
-    updated = (
-        db.query(Alert)
-        .filter(Alert.user_id == user_id, Alert.is_read == False)  # noqa: E712
-        .update({"is_read": True}, synchronize_session=False)
+def mark_all_read(db: Database, *, user_id: str) -> int:
+    """Mark all unread alerts for user as read. Returns documents updated."""
+    updated = update_many_docs(db, "alerts", {"user_id": user_id, "is_read": False}, {"is_read": True})
+    realtime_bus.publish(
+        "alerts_read",
+        user_id=user_id,
+        collection="alerts",
+        data={"unread": 0},
     )
-    db.commit()
     return updated

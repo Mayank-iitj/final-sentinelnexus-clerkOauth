@@ -1,22 +1,22 @@
+"""Database Handle Exports for SentinelNexus (MongoDB)."""
 from __future__ import annotations
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
+from typing import Iterator
 
-from app.core.config import get_settings
+from pymongo.database import Database
 
-settings = get_settings()
-
-engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True, future=True)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
-
-Base = declarative_base()
+from app.db.mongo import mongo_manager
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+def get_db_handle() -> Database:
+    """Return the active pooled MongoDB Database handle (used by background tasks)."""
+    return mongo_manager.get_db()
 
+
+def get_db() -> Iterator[Database]:
+    """FastAPI dependency yielding the active MongoDB Database handle."""
+    yield mongo_manager.get_db()
+
+
+def ensure_mongo_indexes() -> None:
+    mongo_manager.ensure_indexes()

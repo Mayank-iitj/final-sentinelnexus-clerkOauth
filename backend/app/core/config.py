@@ -21,7 +21,9 @@ class Settings(BaseSettings):
     DEBUG: bool = True
 
     # Database / Redis
-    DATABASE_URL: str
+    DATABASE_URL: str = ""
+    MONGODB_URI: str = ""
+    MONGODB_DB_NAME: str = "sentinel_nexus"
     REDIS_URL: str
 
     # Security / JWT
@@ -125,6 +127,14 @@ class Settings(BaseSettings):
     BACKEND_BASE_URL: str = "http://localhost:8000"
 
     @property
+    def active_mongo_uri(self) -> str:
+        if self.MONGODB_URI and self.MONGODB_URI.strip():
+            return self.MONGODB_URI.strip()
+        if self.DATABASE_URL and self.DATABASE_URL.strip().startswith(("mongodb://", "mongodb+srv://")):
+            return self.DATABASE_URL.strip()
+        return "" if self.is_production else "mongodb://localhost:27017"
+
+    @property
     def is_production(self) -> bool:
         return self.ENV.lower() == "production"
 
@@ -138,7 +148,9 @@ class Settings(BaseSettings):
         if not self.is_production:
             return
         missing = []
-        for name in ("DATABASE_URL", "SECRET_KEY", "JWT_SECRET_KEY", "FRONTEND_BASE_URL", "BACKEND_BASE_URL"):
+        if not self.active_mongo_uri:
+            missing.append("MONGODB_URI")
+        for name in ("SECRET_KEY", "JWT_SECRET_KEY", "FRONTEND_BASE_URL", "BACKEND_BASE_URL"):
             if not getattr(self, name, None):
                 missing.append(name)
         if missing:

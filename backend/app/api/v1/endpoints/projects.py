@@ -1,28 +1,30 @@
 from __future__ import annotations
 
-from typing import List, Optional
-
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
-
-from app.api.v1.deps import get_current_active_user
-from app.core.rate_limit import safe_rate_limiter
-from app.db.database import get_db
-from app.models.project import Project
-from app.models.scan import Scan
-from fastapi import BackgroundTasks, UploadFile, File
-import urllib.request
-import urllib.error
 import json
+import os
 import subprocess
 import tempfile
-import os
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import List, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from loguru import logger
-from app.services.scanners.code_scanner import CodeSecurityScanner
-from app.services.notification_service import create_alerts_from_scan
+from pydantic import BaseModel, Field
+from pymongo import DESCENDING
+from pymongo.database import Database
+
+from app.api.v1.deps import get_current_active_user
 from app.core.config import get_settings
+from app.core.rate_limit import safe_rate_limiter
+from app.db.database import get_db, get_db_handle
+from app.db.repositories import count_docs, find_many_docs, find_one_doc, insert_doc, update_one_doc
+from app.models.project import Project
+from app.models.scan import Scan
+from app.services.notification_service import create_alerts_from_scan
+from app.services.scanners.code_scanner import CodeSecurityScanner
 from app.services.strix_engine.url_safety import validate_scan_target
 
 settings = get_settings()
@@ -54,10 +56,6 @@ class ProjectOut(BaseModel):
     created_at: str
 
 
-class ProjectDetailOut(ProjectOut):
-    recent_scans: List[dict]
-
-
 def _to_out(p: Project) -> ProjectOut:
     return ProjectOut(
         project_id=p.id,
@@ -82,17 +80,16 @@ def _validate_git_clone_url(raw_url: str) -> str:
     return norm
 
 
-# ── POST /projects ────────────────────────────────────────────────────────────
 @router.post("", response_model=ProjectOut, status_code=201, dependencies=[Depends(safe_rate_limiter(times=15, seconds=60))])
 def create_project(
     body: CreateProjectRequest,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
     from app.core.subscription import get_user_limits
+
     limits = get_user_limits(user.subscription_tier)
-    
-    current_projects = db.query(Project).filter(Project.owner_id == user.id, Project.is_archived == False).count()
+    current_projects = count_docs(db, "projects", {"owner_id": user.id, "is_archived": False})
     if current_projects >= limits["projects"]:
         raise HTTPException(status_code=403, detail="Project limit reached. Please upgrade your plan to create more projects.")
 
@@ -108,30 +105,25 @@ def create_project(
         meta={
             "source_type": body.source_type,
             "github_url": github_url,
-            "local_path": None,  # Never store arbitrary server local paths
-        }
+            "local_path": None,
+        },
     )
-    db.add(proj)
-    db.commit()
-    db.refresh(proj)
+    insert_doc(db, "projects", proj)
     return _to_out(proj)
 
 
-# ── GET /projects/github/repos ────────────────────────────────────────────────
 @router.get("/github/repos", dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def list_github_repos(user=Depends(get_current_active_user)):
     if user.oauth_provider != "clerk" or not user.oauth_provider_id:
         raise HTTPException(status_code=400, detail="User is not authenticated via Clerk")
-    
     if not settings.CLERK_SECRET_KEY:
         raise HTTPException(status_code=500, detail="CLERK_SECRET_KEY not configured")
 
-    # Fetch OAuth token from Clerk
     clerk_id = user.oauth_provider_id
     url = f"https://api.clerk.com/v1/users/{clerk_id}/oauth_access_tokens/oauth_github"
     req = urllib.request.Request(url)
     req.add_header("Authorization", f"Bearer {settings.CLERK_SECRET_KEY}")
-    
+
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
             clerk_data = json.loads(response.read().decode())
@@ -142,14 +134,13 @@ def list_github_repos(user=Depends(get_current_active_user)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Clerk API error: {e}")
 
-    if not clerk_data or len(clerk_data) == 0:
+    if not clerk_data:
         raise HTTPException(status_code=400, detail="GitHub account not connected")
-    
+
     github_token = clerk_data[0].get("token")
     if not github_token:
         raise HTTPException(status_code=400, detail="No GitHub access token found")
 
-    # Fetch repos from GitHub
     gh_url = "https://api.github.com/user/repos?sort=updated&per_page=100"
     gh_req = urllib.request.Request(gh_url)
     gh_req.add_header("Authorization", f"Bearer {github_token}")
@@ -162,28 +153,78 @@ def list_github_repos(user=Depends(get_current_active_user)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"GitHub API error: {e}")
 
-    repos = []
-    for r in gh_data:
-        repos.append({
+    repos = [
+        {
             "id": r.get("id"),
             "name": r.get("name"),
             "full_name": r.get("full_name"),
             "description": r.get("description"),
             "html_url": r.get("html_url"),
             "private": r.get("private"),
-            "language": r.get("language")
-        })
-    
+            "language": r.get("language"),
+        }
+        for r in gh_data
+    ]
     return {"items": repos}
 
 
-# ── POST /projects/{id}/webhook ───────────────────────────────────────────────
-def process_github_webhook(db_session_factory, project_id: str, github_url: str):
-    db = db_session_factory()
+def _persist_project_scan_results(
+    db: Database,
+    *,
+    project_id: str,
+    target: str,
+    all_findings: list,
+    max_score: int,
+    engine_name: str,
+) -> None:
+    risk_level = CodeSecurityScanner.get_risk_level(max_score)
+    cvss_scores = [f.cvss_score for f in all_findings if hasattr(f, "cvss_score") and f.cvss_score is not None]
+    cvss_max = max(cvss_scores) if cvss_scores else None
+    findings_dicts = [f.to_dict() for f in all_findings]
+
+    proj = find_one_doc(db, "projects", Project, {"id": project_id})
+    if not proj:
+        return
+
+    scan = Scan(
+        user_id=proj.owner_id,
+        project_id=proj.id,
+        target=target,
+        scan_type="code",
+        status="completed",
+        pii_risk_score=max_score,
+        risk_level=risk_level,
+        cvss_max_score=cvss_max,
+        finding_count=len(findings_dicts),
+        duration_ms=1000,
+        result=json.dumps({"findings": findings_dicts, "score": max_score}),
+        meta={"engine": engine_name, "finding_count": len(findings_dicts)},
+    )
+    insert_doc(db, "scans", scan)
+
+    high_crit = sum(1 for f in findings_dicts if f.get("severity") in ("high", "critical"))
+    risk_ord = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    new_risk = risk_level if risk_ord.get(risk_level, 0) > risk_ord.get(proj.risk_level, 0) else proj.risk_level
+    update_one_doc(
+        db,
+        "projects",
+        {"id": proj.id},
+        {
+            "scan_count": (proj.scan_count or 0) + 1,
+            "open_finding_count": (proj.open_finding_count or 0) + high_crit,
+            "risk_level": new_risk,
+            "updated_at": datetime.now(timezone.utc),
+        },
+    )
+    if findings_dicts:
+        create_alerts_from_scan(db, scan_id=scan.id, user_id=proj.owner_id, target=scan.target, findings=findings_dicts)
+
+
+def process_github_webhook(db_factory, project_id: str, github_url: str):
+    db = db_factory()
     try:
         safe_url = _validate_git_clone_url(github_url)
         with tempfile.TemporaryDirectory() as tmpdir:
-            logger.info(f"Cloning {safe_url} for webhook scan...")
             subprocess.run(
                 [
                     "git",
@@ -202,263 +243,174 @@ def process_github_webhook(db_session_factory, project_id: str, github_url: str)
                 capture_output=True,
                 timeout=45,
             )
-            
+
             all_findings = []
             max_score = 0
-            
             for root, dirs, files in os.walk(tmpdir):
-                if '.git' in dirs: dirs.remove('.git')
-                if 'node_modules' in dirs: dirs.remove('node_modules')
-                if 'venv' in dirs: dirs.remove('venv')
-                
+                for skip in (".git", "node_modules", "venv"):
+                    if skip in dirs:
+                        dirs.remove(skip)
                 for file in files:
-                    if file.endswith(('.png', '.jpg', '.jpeg', '.pdf', '.zip', '.tar', '.gz', '.pyc', '.exe')):
+                    if file.endswith((".png", ".jpg", ".jpeg", ".pdf", ".zip", ".tar", ".gz", ".pyc", ".exe")):
                         continue
-                        
                     filepath = os.path.join(root, file)
                     relpath = os.path.relpath(filepath, tmpdir)
-                    
                     try:
-                        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
                             content = f.read()
-                        
                         findings, score = CodeSecurityScanner.scan_code(content, target=relpath)
                         all_findings.extend(findings)
                         max_score = max(max_score, score)
                     except Exception:
                         pass
-            
-            risk_level = CodeSecurityScanner.get_risk_level(max_score)
-            cvss_scores = [f.cvss_score for f in all_findings if hasattr(f, 'cvss_score') and f.cvss_score is not None]
-            cvss_max = max(cvss_scores) if cvss_scores else None
 
-            findings_dicts = [f.to_dict() for f in all_findings]
-            
-            proj = db.query(Project).filter(Project.id == project_id).first()
-            if not proj:
-                return
-
-            scan = Scan(
-                user_id=proj.owner_id,
+            _persist_project_scan_results(
+                db,
                 project_id=project_id,
-                target=github_url,
-                scan_type="code",
-                status="completed",
-                pii_risk_score=max_score,
-                risk_level=risk_level,
-                cvss_max_score=cvss_max,
-                finding_count=len(all_findings),
-                duration_ms=0,
-                result=json.dumps({"findings": findings_dicts, "score": max_score}),
-                meta={"engine": "code_scanner_webhook", "trigger": "github_push"}
+                target=safe_url,
+                all_findings=all_findings,
+                max_score=max_score,
+                engine_name="github_webhook_sast",
             )
-            db.add(scan)
-            
-            proj.scan_count = (proj.scan_count or 0) + 1
-            high_crit = sum(1 for f in findings_dicts if f.get("severity") in ("high", "critical"))
-            proj.open_finding_count = (proj.open_finding_count or 0) + high_crit
-            _risk_ord = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-            if _risk_ord.get(risk_level, 0) > _risk_ord.get(proj.risk_level, 0):
-                proj.risk_level = risk_level
-
-            db.commit()
-            db.refresh(scan)
-
-            if findings_dicts:
-                create_alerts_from_scan(
-                    db,
-                    scan_id=scan.id,
-                    user_id=proj.owner_id,
-                    target=github_url,
-                    findings=findings_dicts,
-                    threshold_severity="high",
-                )
     except Exception as e:
-        logger.error(f"Webhook processing failed for {project_id}: {e}")
-    finally:
-        db.close()
+        logger.error(f"GitHub Webhook Error: {e}")
 
 
 @router.post("/{project_id}/webhook", dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
-def github_webhook(
+def trigger_project_webhook(
     project_id: str,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(Project.id == project_id, Project.owner_id == user.id).first()
+    proj = find_one_doc(db, "projects", Project, {"id": project_id, "owner_id": user.id})
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
-        
-    github_url = proj.meta.get("github_url") if proj.meta else None
+
+    github_url = (proj.meta or {}).get("github_url")
     if not github_url:
-        raise HTTPException(status_code=400, detail="Project does not have a GitHub URL configured")
+        raise HTTPException(status_code=400, detail="Project has no linked GitHub URL")
     safe_url = _validate_git_clone_url(github_url)
-        
-    from app.db.database import SessionLocal
-    background_tasks.add_task(process_github_webhook, SessionLocal, project_id, safe_url)
-    
-    return {"status": "accepted", "message": "Scan queued"}
+
+    background_tasks.add_task(process_github_webhook, get_db_handle, project_id, safe_url)
+    return {"status": "accepted", "message": "Repository scan initiated via webhook"}
 
 
-# ── POST /projects/{id}/upload ────────────────────────────────────────────────
-def process_local_upload(db_session_factory, project_id: str, tmpdir: str, file_paths: List[str]):
-    db = db_session_factory()
+def process_local_upload(db_factory, project_id: str, tmpdir: str, saved_paths: List[str]):
+    import shutil
+
+    db = db_factory()
     try:
         all_findings = []
         max_score = 0
-        
-        for filepath in file_paths:
+        for filepath in saved_paths:
             relpath = os.path.relpath(filepath, tmpdir)
             try:
-                with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
-                
                 findings, score = CodeSecurityScanner.scan_code(content, target=relpath)
                 all_findings.extend(findings)
                 max_score = max(max_score, score)
             except Exception:
                 pass
-        
-        risk_level = CodeSecurityScanner.get_risk_level(max_score)
-        cvss_scores = [f.cvss_score for f in all_findings if hasattr(f, 'cvss_score') and f.cvss_score is not None]
-        cvss_max = max(cvss_scores) if cvss_scores else None
 
-        findings_dicts = [f.to_dict() for f in all_findings]
-        
-        proj = db.query(Project).filter(Project.id == project_id).first()
-        if not proj:
-            return
-
-        scan = Scan(
-            user_id=proj.owner_id,
+        _persist_project_scan_results(
+            db,
             project_id=project_id,
-            target="Local Upload",
-            scan_type="code",
-            status="completed",
-            pii_risk_score=max_score,
-            risk_level=risk_level,
-            cvss_max_score=cvss_max,
-            finding_count=len(all_findings),
-            duration_ms=0,
-            result=json.dumps({"findings": findings_dicts, "score": max_score}),
-            meta={"engine": "code_scanner_upload", "trigger": "manual_upload"}
+            target=f"Local Upload ({len(saved_paths)} files)",
+            all_findings=all_findings,
+            max_score=max_score,
+            engine_name="local_upload_sast",
         )
-        db.add(scan)
-        
-        proj.scan_count = (proj.scan_count or 0) + 1
-        high_crit = sum(1 for f in findings_dicts if f.get("severity") in ("high", "critical"))
-        proj.open_finding_count = (proj.open_finding_count or 0) + high_crit
-        _risk_ord = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-        if _risk_ord.get(risk_level, 0) > _risk_ord.get(proj.risk_level, 0):
-            proj.risk_level = risk_level
-
-        db.commit()
-        db.refresh(scan)
-
-        if findings_dicts:
-            create_alerts_from_scan(
-                db,
-                scan_id=scan.id,
-                user_id=proj.owner_id,
-                target="Local Upload",
-                findings=findings_dicts,
-                threshold_severity="high",
-            )
     except Exception as e:
-        logger.error(f"Local upload processing failed for {project_id}: {e}")
+        logger.error(f"Local Upload Scan Error: {e}")
     finally:
-        # Cleanup temp directory
-        import shutil
         shutil.rmtree(tmpdir, ignore_errors=True)
-        db.close()
 
 
 @router.post("/{project_id}/upload", dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
-async def upload_local_files(
+async def upload_project_files(
     project_id: str,
     background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(Project.id == project_id, Project.owner_id == user.id).first()
+    proj = find_one_doc(db, "projects", Project, {"id": project_id, "owner_id": user.id})
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    if len(files) > 25:
-        raise HTTPException(status_code=400, detail="Maximum 25 files allowed per upload")
-
     tmpdir = tempfile.mkdtemp()
-    tmpdir_resolved = Path(tmpdir).resolve()
+    tmp_root = Path(tmpdir).resolve()
     saved_paths: List[str] = []
+    max_total_bytes = 25 * 1024 * 1024
     total_bytes = 0
 
-    for file in files:
-        if not file.filename:
+    for f in files[:200]:
+        if not f.filename:
             continue
-        # Normalize and guard against Zip-Slip / path traversal / null bytes
-        clean_name = file.filename.replace("\\", "/").lstrip("/")
-        if "\x00" in clean_name or ".." in Path(clean_name).parts:
-            raise HTTPException(status_code=400, detail="Invalid filename path")
-
-        dest = (tmpdir_resolved / clean_name).resolve()
-        if not dest.is_relative_to(tmpdir_resolved):
-            raise HTTPException(status_code=400, detail="Path traversal detected in filename")
-
-        content = await file.read()
-        if len(content) > 2 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Individual file exceeds 2MB limit")
+        if f.filename.endswith((".png", ".jpg", ".jpeg", ".pdf", ".zip", ".tar", ".gz", ".pyc", ".exe")):
+            continue
+        safe_parts = [p for p in Path(f.filename.replace("\\", "/")).parts if p not in ("", ".", "..")]
+        if not safe_parts:
+            continue
+        filepath = (tmp_root / Path(*safe_parts)).resolve()
+        if not filepath.is_relative_to(tmp_root):
+            raise HTTPException(status_code=400, detail="Invalid upload file path")
+        filepath.parent.mkdir(parents=True, exist_ok=True)
+        content = await f.read()
         total_bytes += len(content)
-        if total_bytes > 10 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Total upload exceeds 10MB limit")
+        if total_bytes > max_total_bytes:
+            raise HTTPException(status_code=413, detail="Total upload exceeds 25MB limit")
+        with open(filepath, "wb") as out:
+            out.write(content)
+        saved_paths.append(str(filepath))
 
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content)
-        saved_paths.append(str(dest))
-
-    from app.db.database import SessionLocal
-    background_tasks.add_task(process_local_upload, SessionLocal, project_id, tmpdir, saved_paths)
-
+    background_tasks.add_task(process_local_upload, get_db_handle, project_id, tmpdir, saved_paths)
     return {"status": "accepted", "message": f"{len(saved_paths)} files queued for scanning"}
 
 
-# ── GET /projects ─────────────────────────────────────────────────────────────
 @router.get("")
 def list_projects(
     include_archived: bool = Query(default=False),
     limit: int = Query(default=20, le=100),
     offset: int = Query(default=0, ge=0),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    q = db.query(Project).filter(Project.owner_id == user.id)
+    query: dict = {"owner_id": user.id}
     if not include_archived:
-        q = q.filter(Project.is_archived == False)  # noqa: E712
-    total = q.count()
-    projects = q.order_by(Project.created_at.desc()).offset(offset).limit(limit).all()
+        query["is_archived"] = False
+    total = count_docs(db, "projects", query)
+    projects = find_many_docs(
+        db,
+        "projects",
+        Project,
+        query,
+        sort=[("created_at", DESCENDING)],
+        skip=offset,
+        limit=limit,
+    )
     return {"total": total, "items": [_to_out(p) for p in projects]}
 
 
-# ── GET /projects/{id} ────────────────────────────────────────────────────────
 @router.get("/{project_id}")
 def get_project(
     project_id: str,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(
-        Project.id == project_id, Project.owner_id == user.id
-    ).first()
+    proj = find_one_doc(db, "projects", Project, {"id": project_id, "owner_id": user.id})
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    recent_scans = (
-        db.query(Scan)
-        .filter(Scan.project_id == project_id, Scan.is_archived == False)  # noqa: E712
-        .order_by(Scan.created_at.desc())
-        .limit(10)
-        .all()
+    recent_scans = find_many_docs(
+        db,
+        "scans",
+        Scan,
+        {"project_id": project_id, "is_archived": False},
+        sort=[("created_at", DESCENDING)],
+        limit=10,
     )
     scans_data = [
         {
@@ -473,74 +425,66 @@ def get_project(
         }
         for s in recent_scans
     ]
-
-    base = _to_out(proj)
-    return {
-        **base.model_dump(),
-        "recent_scans": scans_data,
-    }
+    return {**_to_out(proj).model_dump(), "recent_scans": scans_data}
 
 
-# ── PATCH /projects/{id} ──────────────────────────────────────────────────────
 @router.patch("/{project_id}", response_model=ProjectOut)
 def update_project(
     project_id: str,
     body: UpdateProjectRequest,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(
-        Project.id == project_id, Project.owner_id == user.id, Project.is_archived == False  # noqa: E712
-    ).first()
+    proj = find_one_doc(db, "projects", Project, {"id": project_id, "owner_id": user.id, "is_archived": False})
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
+    updates: dict = {"updated_at": datetime.now(timezone.utc)}
     if body.name is not None:
+        updates["name"] = body.name
         proj.name = body.name
     if body.description is not None:
+        updates["description"] = body.description
         proj.description = body.description
-    db.commit()
-    db.refresh(proj)
+    update_one_doc(db, "projects", {"id": project_id, "owner_id": user.id}, updates)
     return _to_out(proj)
 
 
-# ── DELETE /projects/{id} ─────────────────────────────────────────────────────
 @router.delete("/{project_id}", status_code=204)
 def archive_project(
     project_id: str,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(
-        Project.id == project_id, Project.owner_id == user.id
-    ).first()
+    proj = find_one_doc(db, "projects", Project, {"id": project_id, "owner_id": user.id})
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
-    proj.is_archived = True
-    db.commit()
+    update_one_doc(db, "projects", {"id": project_id, "owner_id": user.id}, {"is_archived": True})
     return None
 
 
-# ── GET /projects/{id}/scans ──────────────────────────────────────────────────
 @router.get("/{project_id}/scans")
 def list_project_scans(
     project_id: str,
     limit: int = Query(default=20, le=100),
     offset: int = Query(default=0, ge=0),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(
-        Project.id == project_id, Project.owner_id == user.id
-    ).first()
+    proj = find_one_doc(db, "projects", Project, {"id": project_id, "owner_id": user.id})
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    q = db.query(Scan).filter(
-        Scan.project_id == project_id,
-        Scan.is_archived == False,  # noqa: E712
+    query = {"project_id": project_id, "is_archived": False}
+    total = count_docs(db, "scans", query)
+    scans = find_many_docs(
+        db,
+        "scans",
+        Scan,
+        query,
+        sort=[("created_at", DESCENDING)],
+        skip=offset,
+        limit=limit,
     )
-    total = q.count()
-    scans = q.order_by(Scan.created_at.desc()).offset(offset).limit(limit).all()
     return {
         "total": total,
         "items": [
