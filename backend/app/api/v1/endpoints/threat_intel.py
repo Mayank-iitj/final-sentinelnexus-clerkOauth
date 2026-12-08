@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from typing import Any, Dict
 
 from app.api.v1.deps import get_current_active_user
+from app.core.rate_limit import safe_rate_limiter
 from app.db.database import get_db
 from app.models.threat import ThreatPrediction, DarkWebMention
 
@@ -42,7 +43,7 @@ from fastapi import BackgroundTasks
 from app.services.scanners.darkweb_scanner import scan_domain_darkweb
 from app.db.database import SessionLocal
 
-@router.post("/dark-web/scan")
+@router.post("/dark-web/scan", dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
 def trigger_darkweb_scan(
     body: SimRequest,
     background_tasks: BackgroundTasks,
@@ -51,7 +52,7 @@ def trigger_darkweb_scan(
     background_tasks.add_task(scan_domain_darkweb, SessionLocal, user.id, body.target)
     return {"status": "accepted", "message": f"Dark Web scan initiated for {body.target}"}
 
-@router.post("/simulate")
+@router.post("/simulate", dependencies=[Depends(safe_rate_limiter(times=15, seconds=60))])
 def run_simulation(
     body: SimRequest,
     db: Session = Depends(get_db),

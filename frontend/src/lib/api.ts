@@ -627,3 +627,255 @@ export const getDarkWebMentions = () =>
 
 export const scanDarkWeb = (domain: string) =>
   api<{ status: string, message: string }>("/threats/dark-web/scan", { method: "POST", body: JSON.stringify({ target: domain }) });
+
+// ── Strix Autonomous Pentest Engine ──────────────────────────────────────────
+export interface StrixSkillItem {
+  name: string;
+  key: string;
+  category: string;
+  description: string;
+  internal: boolean;
+}
+
+export interface StrixSkillsCatalog {
+  total: number;
+  scan_modes: Record<string, { max_turns: number; max_workers: number; max_crawl_pages: number; max_probes_per_endpoint: number; default_vulnerabilities: string[] }>;
+  categories: Record<string, StrixSkillItem[]>;
+}
+
+export interface StrixAgentNode {
+  id: string;
+  name: string;
+  role: string;
+  parent_id: string | null;
+  skills: string[];
+  task: string;
+  status: string;
+  summary: string;
+  findings_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StrixFinding {
+  id: string;
+  finding_type: string;
+  title?: string;
+  severity: string;
+  cvss_score?: number;
+  cvss_vector?: string;
+  cwe?: string;
+  endpoint?: string;
+  method?: string;
+  parameter?: string;
+  poc_description?: string;
+  evidence?: string;
+  counterevidence?: string;
+  closure_state?: string;
+  confidence?: number;
+  remediation?: string;
+  patch_code?: string;
+  iac_update?: string;
+}
+
+export interface StrixRunState {
+  run_id: string;
+  target: string;
+  scan_mode: string;
+  status: string;
+  phase: string;
+  tech_stack: string[];
+  selected_skills: string[];
+  discovered_urls: string[];
+  api_endpoints: string[];
+  threat_model: {
+    target_identity?: string;
+    overview?: string;
+    trust_boundaries?: string[];
+    attack_surface?: Array<{ endpoint: string; vector: string }>;
+    severity_calibration?: Record<string, string>;
+    attacker_profiles?: string[];
+  } | null;
+  findings: StrixFinding[];
+  ruled_out: StrixFinding[];
+  open_proof_gaps: StrixFinding[];
+  duplicates_removed: Array<{ id?: string; title?: string; duplicate_of?: string; reason?: string }>;
+  coverage: {
+    complete: boolean;
+    run_status: string;
+    summary: { total_entries: number; covered_skills_count: number; gap_count: number; by_outcome: Record<string, number> };
+    agent_reported: Array<{ id: string; surface: string; vulnerability_class: string; outcome: string; outcome_label: string; evidence: string; agent_name: string }>;
+    gaps: Array<{ skill: string; reason: string }>;
+  } | null;
+  agents: StrixAgentNode[];
+  execution_log: Array<{ timestamp: string; agent_id: string; level: string; message: string }>;
+  notes: Array<{ id: string; author_id: string; category: string; content: string; timestamp: string }>;
+  cvss_max: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export const getStrixSkills = () =>
+  api<StrixSkillsCatalog>("/strix/skills");
+
+export const launchStrixRun = (payload: {
+  target: string;
+  scan_mode: string;
+  source_code?: string;
+  requested_skills?: string[];
+  jwt_token?: string;
+  allow_private_targets?: boolean;
+}) =>
+  api<{ run_id: string; status: string; phase: string; stream_url: string; run: StrixRunState }>(
+    "/strix/runs",
+    { method: "POST", body: JSON.stringify(payload) }
+  );
+
+export const listStrixRuns = () =>
+  withNetworkFallback(api<{ items: any[] }>("/strix/runs"), { items: [] });
+
+export const getStrixRun = (runId: string) =>
+  api<StrixRunState>(`/strix/runs/${runId}`);
+
+export const controlStrixRun = (runId: string, action: "pause" | "resume" | "stop") =>
+  api<{ run_id: string; action: string; status: string }>(`/strix/runs/${runId}/control`, {
+    method: "POST",
+    body: JSON.stringify({ action }),
+  });
+
+export const analyzeStrixJwt = (token: string) =>
+  api<{ valid_structure: boolean; header?: any; payload?: any; issues: string[] }>("/strix/jwt/analyze", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+
+// ── PentAGI Autonomous Flows, Knowledge Graph, Memory & Intel ───────────────
+export interface PentagiFlowState {
+  flow_id: string;
+  target: string;
+  goal: string;
+  status: string;
+  phase: string;
+  recalled_memories: Array<{ id: string; kind: string; title: string; content: string; score?: number }>;
+  subtasks: Array<{ id: string; title: string; kind: string; agent: string; status: string; result: string }>;
+  refiner_events: Array<{ action: string; reason: string; subtask?: any }>;
+  adviser_notes: Array<{ source: string; recommendation: string }>;
+  tech_stack: string[];
+  intel_results: any[];
+  findings: StrixFinding[];
+  knowledge_graph: {
+    nodes: Array<{ id: string; type: string; label: string; properties?: Record<string, any> }>;
+    edges: Array<{ source: string; target: string; relation: string }>;
+    summary: { node_count: number; edge_count: number; by_type: Record<string, number> };
+    mermaid?: string;
+  };
+  logs: Array<{ timestamp: string; agent: string; level: string; message: string }>;
+  cvss_max: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export const launchPentagiFlow = (payload: {
+  target: string;
+  goal: string;
+  source_code?: string;
+  jwt_token?: string;
+}) =>
+  api<{ flow_id: string; status: string; stream_url: string; flow: PentagiFlowState }>(
+    "/pentagi/flows",
+    { method: "POST", body: JSON.stringify(payload) }
+  );
+
+export const listPentagiFlows = () =>
+  withNetworkFallback(api<{ items: any[] }>("/pentagi/flows"), { items: [] });
+
+export const getPentagiFlow = (flowId: string) =>
+  api<PentagiFlowState>(`/pentagi/flows/${flowId}`);
+
+export const controlPentagiFlow = (flowId: string, action: "pause" | "resume" | "stop") =>
+  api<{ flow_id: string; action: string; status: string }>(`/pentagi/flows/${flowId}/control`, {
+    method: "POST",
+    body: JSON.stringify({ action }),
+  });
+
+export const searchPentagiMemory = (query: string) =>
+  api<{ items: any[] }>("/pentagi/memory/search", {
+    method: "POST",
+    body: JSON.stringify({ query, limit: 15 }),
+  });
+
+export const searchPentagiIntel = (payload: { query: string; package?: string; ecosystem?: string; version?: string }) =>
+  api<{ sploitus: any; osv: any }>("/pentagi/intel/search", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+// ── 6-Pillar Enterprise Autonomous Defense & Next-Gen WAAP ───────────────────
+export const getDefenseOverview = () =>
+  api<any>("/defense/overview");
+
+export const createOnboardingBundle = (target_domain: string, mode = "all") =>
+  api<any>("/defense/onboarding/bundle", { method: "POST", body: JSON.stringify({ target_domain, mode }) });
+
+export const runShadowDiscovery = (domain: string) =>
+  api<any>("/defense/discovery/shadow-it", { method: "POST", body: JSON.stringify({ domain }) });
+
+export const buildApiCatalog = (payload: { openapi_spec?: any; observed_paths?: any[]; graphql_sdl?: string; grpc_proto?: string }) =>
+  api<any>("/defense/discovery/api-catalog", { method: "POST", body: JSON.stringify(payload) });
+
+export const generateSbom = (manifest_text: string, project_name = "sentinelnexus-app") =>
+  api<any>("/defense/discovery/sbom", { method: "POST", body: JSON.stringify({ manifest_text, project_name, check_osv: true }) });
+
+export const evaluateWaap = (payload: any) =>
+  api<any>("/defense/waap/evaluate", { method: "POST", body: JSON.stringify(payload) });
+
+export const checkClientScripts = (scripts: any[]) =>
+  api<any>("/defense/waap/client-scripts", { method: "POST", body: JSON.stringify({ scripts }) });
+
+export const deployVirtualPatch = (payload: { cve_or_finding: string; path_pattern: string; blocked_pattern: string; mode: "canary" | "enforce" }) =>
+  api<any>("/defense/self-healing/virtual-patches", { method: "POST", body: JSON.stringify(payload) });
+
+export const canaryPatch = (patchId: string) =>
+  api<any>(`/defense/self-healing/virtual-patches/${patchId}/canary`, { method: "POST" });
+
+export const rollbackPatch = (patchId: string) =>
+  api<any>(`/defense/self-healing/virtual-patches/${patchId}/rollback`, { method: "POST" });
+
+export const createAutoPr = (payload: { provider: string; repo_full_name: string; file_path: string; original_code: string; patched_code: string }) =>
+  api<any>("/defense/self-healing/auto-pr", { method: "POST", body: JSON.stringify(payload) });
+
+export const registerPentestSchedule = (payload: { target: string; interval_minutes: number; scan_mode: string }) =>
+  api<any>("/defense/self-healing/pentest-schedules", { method: "POST", body: JSON.stringify(payload) });
+
+export const triggerPentestSchedule = (scheduleId: string) =>
+  api<any>(`/defense/self-healing/pentest-schedules/${scheduleId}/trigger`, { method: "POST" });
+
+export const scanRotateSecrets = (text: string, auto_rotate = true) =>
+  api<any>("/defense/self-healing/secrets-hygiene", { method: "POST", body: JSON.stringify({ text, auto_rotate }) });
+
+export const containThreat = (payload: { ip?: string; token_id?: string; account_id?: string; reason: string }) =>
+  api<any>("/defense/ir/contain", { method: "POST", body: JSON.stringify(payload) });
+
+export const issueHoneytoken = (label: string, placement = "/.env.backup") =>
+  api<any>("/defense/deception/honeytokens", { method: "POST", body: JSON.stringify({ label, placement }) });
+
+export const runDlpScan = (text: string) =>
+  api<any>("/defense/posture/dlp", { method: "POST", body: JSON.stringify({ text }) });
+
+export const runPostureAudit = (payload: { host: string; iam_policies?: any[]; identities?: any[] }) =>
+  api<any>("/defense/posture/audit", { method: "POST", body: JSON.stringify(payload) });
+
+export const updateAutonomyPolicy = (payload: { mode?: string; confidence_threshold?: number; data_residency?: string }) =>
+  api<any>("/defense/governance/autonomy", { method: "POST", body: JSON.stringify(payload) });
+
+export const resolveDecision = (decisionId: string, approve: boolean) =>
+  api<any>(`/defense/governance/decisions/${decisionId}/resolve?approve=${approve}`, { method: "POST" });
+
+export const generateCompliancePackage = (frameworks?: string[]) =>
+  api<any>("/defense/compliance/package", { method: "POST", body: JSON.stringify({ frameworks }) });
+
+export const configureConnector = (payload: { provider: string; webhook_url: string; secret?: string }) =>
+  api<any>("/defense/connectors", { method: "POST", body: JSON.stringify(payload) });
+
+export const testConnector = (provider: string) =>
+  api<any>("/defense/connectors/test", { method: "POST", body: JSON.stringify({ provider }) });

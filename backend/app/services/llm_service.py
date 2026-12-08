@@ -20,12 +20,13 @@ class LLMService:
         else:
             self._available = True
             self.client = OpenAI(
-                base_url="https://openrouter.ai/api/v1",
+                base_url="https://agentrouter.org/v1",
                 api_key=api_key,
             )
 
-        self.default_model = "nvidia/nemotron-3-ultra-550b-a55b:free"
-        self.fast_model = "nvidia/nemotron-3-ultra-550b-a55b:free"
+        self.default_model = "meta-llama/llama-3-8b-instruct:free"
+        self.fast_model = "meta-llama/llama-3-8b-instruct:free"
+        self.fallback_model = "minimax/minimax-m3:free"
         
         self.system_prompt = (
             "You are SentinelNexus, an elite, highly advanced autonomous CyberSecurity AI. "
@@ -61,8 +62,19 @@ class LLMService:
             )
             return chat_completion.choices[0].message.content
         except Exception as e:
-            logger.error(f"Error calling OpenRouter API: {e}")
-            return f"Error: Communication with the SentinelNexus AI Core failed. Reason: {str(e)}"
+            logger.warning(f"Error calling OpenRouter API with {model}: {e}. Attempting fallback.")
+            try:
+                logger.info(f"Generating LLM response using fallback model {self.fallback_model}")
+                chat_completion = self.client.chat.completions.create(
+                    messages=full_messages,
+                    model=self.fallback_model,
+                    temperature=0.2,
+                    max_tokens=2048,
+                )
+                return chat_completion.choices[0].message.content
+            except Exception as fallback_e:
+                logger.error(f"Error calling OpenRouter API with fallback {self.fallback_model}: {fallback_e}")
+                return f"Error: Communication with the SentinelNexus AI Core failed. Reason: {str(fallback_e)}"
 
     def generate_chat_stream(
         self,
@@ -91,5 +103,19 @@ class LLMService:
                 if chunk.choices[0].delta.content is not None:
                     yield chunk.choices[0].delta.content
         except Exception as e:
-            logger.error(f"Error streaming from OpenRouter API: {e}")
-            yield f"\n\n[ERROR: Communication with the SentinelNexus AI Core failed. Reason: {str(e)}]"
+            logger.warning(f"Error streaming from OpenRouter API with {model}: {e}. Attempting fallback.")
+            try:
+                logger.info(f"Streaming LLM response using fallback model {self.fallback_model}")
+                stream = self.client.chat.completions.create(
+                    messages=full_messages,
+                    model=self.fallback_model,
+                    temperature=0.2,
+                    max_tokens=2048,
+                    stream=True
+                )
+                for chunk in stream:
+                    if chunk.choices[0].delta.content is not None:
+                        yield chunk.choices[0].delta.content
+            except Exception as fallback_e:
+                logger.error(f"Error streaming from OpenRouter API with fallback {self.fallback_model}: {fallback_e}")
+                yield f"\n\n[ERROR: Communication with the SentinelNexus AI Core failed. Reason: {str(fallback_e)}]"

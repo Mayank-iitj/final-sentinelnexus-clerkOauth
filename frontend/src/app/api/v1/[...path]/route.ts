@@ -69,8 +69,23 @@ async function proxy(
     pathSegments = [];
   }
 
+  const pathSegmentsSafe = pathSegments.filter((seg) => Boolean(seg));
+  for (const seg of pathSegmentsSafe) {
+    const low = seg.toLowerCase();
+    if (
+      seg === ".." ||
+      seg === "." ||
+      low.includes("%2e") ||
+      seg.includes("\\") ||
+      seg.includes("://") ||
+      /[\x00-\x1f]/.test(seg)
+    ) {
+      return errorResponse("Invalid API path segment", 400);
+    }
+  }
+
   const pathStr =
-    pathSegments.length > 0 ? `/api/v1/${pathSegments.join("/")}` : "/api/v1";
+    pathSegmentsSafe.length > 0 ? `/api/v1/${pathSegmentsSafe.join("/")}` : "/api/v1";
   let backendUrl: URL;
   try {
     backendUrl = new URL(`${pathStr}${request.nextUrl.search}`, BACKEND_ORIGIN);

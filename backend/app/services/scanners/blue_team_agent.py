@@ -80,26 +80,44 @@ resource "aws_security_group_rule" "db_strict_access" {
 
     @staticmethod
     def generate_remediation(finding_type: str, severity: str, context: str = "", technique: str = "") -> Dict[str, Any]:
+        from app.services.llm_service import LLMService
+        from app.services.strix_engine.verifier import generate_fix_patch
+
         session_id = str(uuid.uuid4())
-        logger.info(f"[{session_id}] Generating remediation for {finding_type} ({severity}) - Technique: {technique}")
-        
-        # In a real setup, an LLM chain would take the `finding_type` and `technique` to generate code
-        patch_code = AutonomousBlueTeamAgent._generate_patch_code(technique, context)
-        iac_update = AutonomousBlueTeamAgent._generate_iac_update(technique)
-        
-        # Calculate confidence based on severity and known patterns
-        confidence_base = 0.95 if severity == "critical" else 0.85
-        import random
-        confidence = round(confidence_base - random.uniform(0, 0.1), 2)
-        
+        logger.info(f"[{session_id}] Generating Strix-backed remediation for {finding_type} ({severity}) - Technique: {technique}")
+
+        llm = LLMService()
+        patch_res = generate_fix_patch(
+            {
+                "finding_type": finding_type or technique,
+                "severity": severity,
+                "endpoint": context,
+                "evidence": f"{technique} {context}".strip(),
+            },
+            llm_service=llm,
+        )
+
+        # Fallback to specific known template if LLM was unavailable and template exists
+        patch_code = patch_res["patch_code"]
+        iac_update = patch_res["iac_update"]
+        if not getattr(llm, "_available", False):
+            tpl_patch = AutonomousBlueTeamAgent._generate_patch_code(technique, context)
+            if not tpl_patch.startswith("# General sanitization"):
+                patch_code = tpl_patch
+            tpl_iac = AutonomousBlueTeamAgent._generate_iac_update(technique)
+            if not tpl_iac.startswith("# No specific IaC"):
+                iac_update = tpl_iac
+
+        confidence = 0.92 if getattr(llm, "_available", False) else (0.88 if severity == "critical" else 0.80)
+
         return {
             "remediation_id": session_id,
             "timestamp": datetime.datetime.now().isoformat(),
             "finding_type": finding_type,
             "technique": technique,
-            "recommended_action": f"Apply generated defensive patch and infrastructure updates for {technique}.",
+            "recommended_action": patch_res["remediation_steps"],
             "patch_code": patch_code,
             "iac_update": iac_update,
             "confidence_score": confidence,
-            "status": "ready_for_review"
+            "status": "ready_for_review",
         }

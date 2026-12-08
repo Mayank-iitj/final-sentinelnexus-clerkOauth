@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_active_user
+from app.core.rate_limit import safe_rate_limiter
 from app.db.database import get_db
 from app.models.project import Project
 from app.models.scan import Scan
@@ -17,10 +18,12 @@ import json
 import subprocess
 import tempfile
 import os
+from pathlib import Path
 from loguru import logger
 from app.services.scanners.code_scanner import CodeSecurityScanner
 from app.services.notification_service import create_alerts_from_scan
 from app.core.config import get_settings
+from app.services.strix_engine.url_safety import validate_scan_target
 
 settings = get_settings()
 
@@ -68,8 +71,19 @@ def _to_out(p: Project) -> ProjectOut:
     )
 
 
+def _validate_git_clone_url(raw_url: str) -> str:
+    """Validate Git URL against argument injection, ext::, file://, and SSRF."""
+    url = (raw_url or "").strip()
+    if not url or url.startswith("-") or "ext::" in url.lower():
+        raise HTTPException(status_code=400, detail="Invalid repository URL")
+    ok, norm, reason = validate_scan_target(url, allow_private_targets=False)
+    if not ok or not norm.startswith("https://"):
+        raise HTTPException(status_code=400, detail=f"Repository URL rejected by security policy: {reason}")
+    return norm
+
+
 # ── POST /projects ────────────────────────────────────────────────────────────
-@router.post("", response_model=ProjectOut, status_code=201)
+@router.post("", response_model=ProjectOut, status_code=201, dependencies=[Depends(safe_rate_limiter(times=15, seconds=60))])
 def create_project(
     body: CreateProjectRequest,
     db: Session = Depends(get_db),
@@ -82,6 +96,8 @@ def create_project(
     if current_projects >= limits["projects"]:
         raise HTTPException(status_code=403, detail="Project limit reached. Please upgrade your plan to create more projects.")
 
+    github_url = _validate_git_clone_url(body.github_url) if body.github_url else None
+
     proj = Project(
         name=body.name,
         description=body.description,
@@ -91,8 +107,8 @@ def create_project(
         open_finding_count=0,
         meta={
             "source_type": body.source_type,
-            "github_url": body.github_url,
-            "local_path": body.local_path,
+            "github_url": github_url,
+            "local_path": None,  # Never store arbitrary server local paths
         }
     )
     db.add(proj)
@@ -102,7 +118,7 @@ def create_project(
 
 
 # ── GET /projects/github/repos ────────────────────────────────────────────────
-@router.get("/github/repos")
+@router.get("/github/repos", dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def list_github_repos(user=Depends(get_current_active_user)):
     if user.oauth_provider != "clerk" or not user.oauth_provider_id:
         raise HTTPException(status_code=400, detail="User is not authenticated via Clerk")
@@ -165,9 +181,27 @@ def list_github_repos(user=Depends(get_current_active_user)):
 def process_github_webhook(db_session_factory, project_id: str, github_url: str):
     db = db_session_factory()
     try:
+        safe_url = _validate_git_clone_url(github_url)
         with tempfile.TemporaryDirectory() as tmpdir:
-            logger.info(f"Cloning {github_url} for webhook scan...")
-            subprocess.run(["git", "clone", "--depth", "1", github_url, tmpdir], check=True, capture_output=True)
+            logger.info(f"Cloning {safe_url} for webhook scan...")
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "protocol.file.allow=never",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--",
+                    safe_url,
+                    tmpdir,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=45,
+            )
             
             all_findings = []
             max_score = 0
@@ -245,22 +279,24 @@ def process_github_webhook(db_session_factory, project_id: str, github_url: str)
         db.close()
 
 
-@router.post("/{project_id}/webhook")
+@router.post("/{project_id}/webhook", dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
 def github_webhook(
     project_id: str,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    proj = db.query(Project).filter(Project.id == project_id, Project.owner_id == user.id).first()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
         
     github_url = proj.meta.get("github_url") if proj.meta else None
     if not github_url:
         raise HTTPException(status_code=400, detail="Project does not have a GitHub URL configured")
+    safe_url = _validate_git_clone_url(github_url)
         
     from app.db.database import SessionLocal
-    background_tasks.add_task(process_github_webhook, SessionLocal, project_id, github_url)
+    background_tasks.add_task(process_github_webhook, SessionLocal, project_id, safe_url)
     
     return {"status": "accepted", "message": "Scan queued"}
 
@@ -338,36 +374,52 @@ def process_local_upload(db_session_factory, project_id: str, tmpdir: str, file_
         db.close()
 
 
-@router.post("/{project_id}/upload")
+@router.post("/{project_id}/upload", dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
 async def upload_local_files(
     project_id: str,
     background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(get_current_active_user),
 ):
-    proj = db.query(Project).filter(Project.id == project_id).first()
+    proj = db.query(Project).filter(Project.id == project_id, Project.owner_id == user.id).first()
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
-        
+
+    if len(files) > 25:
+        raise HTTPException(status_code=400, detail="Maximum 25 files allowed per upload")
+
     tmpdir = tempfile.mkdtemp()
-    saved_paths = []
-    
-    # Save uploaded files to the temporary directory
+    tmpdir_resolved = Path(tmpdir).resolve()
+    saved_paths: List[str] = []
+    total_bytes = 0
+
     for file in files:
         if not file.filename:
             continue
-            
-        file_path = os.path.join(tmpdir, file.filename)
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        
-        with open(file_path, "wb") as buffer:
-            content = await file.read()
-            buffer.write(content)
-        saved_paths.append(file_path)
-        
+        # Normalize and guard against Zip-Slip / path traversal / null bytes
+        clean_name = file.filename.replace("\\", "/").lstrip("/")
+        if "\x00" in clean_name or ".." in Path(clean_name).parts:
+            raise HTTPException(status_code=400, detail="Invalid filename path")
+
+        dest = (tmpdir_resolved / clean_name).resolve()
+        if not dest.is_relative_to(tmpdir_resolved):
+            raise HTTPException(status_code=400, detail="Path traversal detected in filename")
+
+        content = await file.read()
+        if len(content) > 2 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Individual file exceeds 2MB limit")
+        total_bytes += len(content)
+        if total_bytes > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Total upload exceeds 10MB limit")
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+        saved_paths.append(str(dest))
+
     from app.db.database import SessionLocal
     background_tasks.add_task(process_local_upload, SessionLocal, project_id, tmpdir, saved_paths)
-    
+
     return {"status": "accepted", "message": f"{len(saved_paths)} files queued for scanning"}
 
 

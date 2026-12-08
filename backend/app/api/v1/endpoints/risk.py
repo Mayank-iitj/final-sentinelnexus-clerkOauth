@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_active_user
+from app.core.rate_limit import safe_rate_limiter
 from app.db.database import get_db
 from app.services.risk_engine import compute_risk_scores
 
@@ -28,7 +29,7 @@ class RiskOut(BaseModel):
     explanation: Dict[str, Any]
 
 
-@router.post("/score", response_model=List[RiskOut])
+@router.post("/score", response_model=List[RiskOut], dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def score_findings(body: List[FindingIn], db: Session = Depends(get_db), user=Depends(get_current_active_user)):
     if not body:
         raise HTTPException(status_code=400, detail="No findings provided")

@@ -18,6 +18,9 @@ from app.api.v1.endpoints import (
     payments,
     ai_agents,
     deepfake,
+    strix,
+    pentagi,
+    defense,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -37,3 +40,6 @@ api_router.include_router(security.router)
 api_router.include_router(payments.router)
 api_router.include_router(ai_agents.router)
 api_router.include_router(deepfake.router)
+api_router.include_router(strix.router)
+api_router.include_router(pentagi.router)
+api_router.include_router(defense.router)

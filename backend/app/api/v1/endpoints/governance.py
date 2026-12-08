@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 from pydantic import BaseModel
 
 from app.api.v1.deps import get_current_active_user
+from app.core.rate_limit import safe_rate_limiter
 from app.db.database import get_db
 from app.models.governance import AIAsset, RuntimePolicy, AuditTrail
 
@@ -14,7 +15,7 @@ class AssetCreate(BaseModel):
     asset_type: str
     provider: str
 
-@router.post("/assets")
+@router.post("/assets", dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def create_asset(
     asset_in: AssetCreate,
     db: Session = Depends(get_db),

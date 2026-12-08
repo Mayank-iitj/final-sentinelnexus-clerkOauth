@@ -115,19 +115,27 @@ def _redact(text: str) -> str:
 # JSON body string extraction
 # ---------------------------------------------------------------------------
 
-def _flatten_strings(obj: object, depth: int = 0) -> str:
+_SAST_SCAN_PATHS = frozenset({"/api/v1/strix/runs", "/api/v1/pentagi/flows"})
+_SAST_SKIP_KEYS = frozenset({"source_code", "jwt_token"})
+
+
+def _flatten_strings(obj: object, depth: int = 0, *, skip_keys: frozenset[str] = frozenset()) -> str:
     if depth > 8:
         return ""
     if isinstance(obj, str):
         return obj
     if isinstance(obj, dict):
-        return "\n".join(_flatten_strings(v, depth + 1) for v in obj.values())
+        return "\n".join(
+            _flatten_strings(v, depth + 1, skip_keys=skip_keys)
+            for k, v in obj.items()
+            if k not in skip_keys
+        )
     if isinstance(obj, list):
-        return "\n".join(_flatten_strings(i, depth + 1) for i in obj)
+        return "\n".join(_flatten_strings(i, depth + 1, skip_keys=skip_keys) for i in obj)
     return ""
 
 
-def _extract_text(raw_body: bytes) -> str:
+def _extract_text(raw_body: bytes, *, skip_keys: frozenset[str] = frozenset()) -> str:
     """Extract all string content from the body for scanning."""
     try:
         text = raw_body.decode("utf-8", errors="replace")
@@ -135,7 +143,7 @@ def _extract_text(raw_body: bytes) -> str:
         return ""
     try:
         parsed = json.loads(text)
-        return _flatten_strings(parsed)
+        return _flatten_strings(parsed, skip_keys=skip_keys)
     except (json.JSONDecodeError, ValueError):
         return text
 
@@ -205,8 +213,18 @@ class SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # ── Layer 0: IP ban check ───────────────────────────────────────────
+        # ── Layer 0: IP ban & Containment Quarantine check ──────────────────
         ip = _get_ip(scope)
+        try:
+            from app.services.enterprise_defense.ir_and_posture import get_ir_components
+
+            if get_ir_components()["containment"].is_ip_quarantined(ip):
+                if not self.shadow_mode:
+                    await _send_blocked(scope, send, score=100.0, kind="containment_quarantine")
+                    return
+        except Exception:
+            pass
+
         try:
             redis = self._get_redis(scope)
             if await is_banned(redis, ip):
@@ -235,7 +253,21 @@ class SecurityMiddleware:
             raw_body, reconstructed_receive = await self._read_and_reconstruct(receive)
 
             # ── Extract text ────────────────────────────────────────────────
-            original_text = _extract_text(raw_body)
+            skip_keys = _SAST_SKIP_KEYS if path in _SAST_SCAN_PATHS else frozenset()
+            original_text = _extract_text(raw_body, skip_keys=skip_keys)
+
+            # ── Surgical Virtual Patch Evaluation ───────────────────────────
+            try:
+                from app.services.enterprise_defense.self_healing import get_self_healing_components
+
+                vp_hit = get_self_healing_components()["vpatch"].evaluate_request(
+                    path=path, body_text=original_text
+                )
+                if vp_hit and vp_hit.get("mode") == "enforce" and not self.shadow_mode:
+                    await _send_blocked(scope, send, score=100.0, kind=f"virtual_patch:{vp_hit['patch_id']}")
+                    return
+            except Exception:
+                pass
 
             # ── Layer 1: Obfuscation unwrap ─────────────────────────────────
             obf_result, decoded_text = check_obfuscation(original_text)

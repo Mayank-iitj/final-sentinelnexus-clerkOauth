@@ -19,6 +19,8 @@ import {
 
 const navItems = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/defense", label: "Defense WAAP", icon: ShieldAlert },
+  { href: "/cyberpentest", label: "Strix & PentAGI", icon: Crosshair },
   { href: "/boardroom", label: "Boardroom", icon: Briefcase },
   { href: "/trust-score", label: "Trust Score", icon: Star },
   { href: "/heatmap", label: "Risk Heatmap", icon: Map },

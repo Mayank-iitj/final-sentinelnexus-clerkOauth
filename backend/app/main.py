@@ -61,14 +61,77 @@ class SecurityHeadersMiddleware:
                 headers["X-Content-Type-Options"] = "nosniff"
                 headers["X-Frame-Options"] = "DENY"
                 headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-                headers["Permissions-Policy"] = "geolocation=(), microphone=()"
+                headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=(), payment=()"
+                headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
+                headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
+                headers["Cross-Origin-Resource-Policy"] = "same-origin"
+                headers["X-Permitted-Cross-Domain-Policies"] = "none"
+                path = scope.get("path", "")
+                if path.startswith("/api/") and not path.endswith("/stream") and not path.endswith("/chat"):
+                    headers.setdefault("Cache-Control", "no-store, max-age=0")
                 headers["Content-Security-Policy"] = (
                     "default-src 'self'; img-src 'self' data:; "
-                    "style-src 'self' 'unsafe-inline'; script-src 'self'"
+                    "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+                    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
                 )
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+class GlobalRateLimitAndSizeMiddleware:
+    """
+    Pure ASGI guard enforcing maximum payload size (12MB) and a global per-IP
+    sliding-window ceiling across all routes without buffering streaming responses.
+    """
+
+    _MAX_CONTENT_LENGTH = 12 * 1024 * 1024
+    _EXEMPT_PATHS = frozenset({"/health", "/metrics", "/"})
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "/")
+        headers_dict = dict(scope.get("headers", []))
+        content_length_raw = headers_dict.get(b"content-length")
+        if content_length_raw:
+            try:
+                if int(content_length_raw) > self._MAX_CONTENT_LENGTH:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request payload exceeds maximum allowed size (12MB)."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+
+        if settings.RATE_LIMIT_ENABLED and path not in self._EXEMPT_PATHS and not scope.get("method", "") == "OPTIONS":
+            from app.core.rate_limit import check_memory_rate_limit
+
+            xff = headers_dict.get(b"x-forwarded-for", b"").decode("utf-8", errors="ignore")
+            ip = xff.split(",")[0].strip() if xff else ((scope.get("client") or ("unknown", 0))[0])
+            ceiling = max(settings.RATE_LIMIT_REQUESTS * 2, 180)
+            allowed, retry_after = check_memory_rate_limit(
+                f"global:{ip}",
+                times=ceiling,
+                seconds=settings.RATE_LIMIT_WINDOW_SECONDS,
+            )
+            if not allowed:
+                resp = JSONResponse(
+                    status_code=429,
+                    content={"detail": "Global rate limit exceeded. Please slow down."},
+                    headers={"Retry-After": str(retry_after)},
+                )
+                await resp(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
 
 
 class RequestLoggingMiddleware:
@@ -252,6 +315,9 @@ def create_app() -> FastAPI:
         version=settings.APP_VERSION,
         description="AI Compliance & Risk Intelligence Platform",
         lifespan=_lifespan,
+        docs_url=None if settings.is_production else "/docs",
+        redoc_url=None if settings.is_production else "/redoc",
+        openapi_url=None if settings.is_production else "/openapi.json",
         openapi_tags=[
             {"name": "auth", "description": "Authentication & OAuth"},
             {"name": "users", "description": "User profile"},
@@ -259,13 +325,15 @@ def create_app() -> FastAPI:
         ],
     )
 
-    app.add_middleware(SessionMiddleware, secret_key=settings.SECRET_KEY)
+    app.add_middleware(SessionMiddleware, secret_key=settings.SECRET_KEY, https_only=settings.is_production, same_site="lax")
 
     app.add_middleware(SecurityHeadersMiddleware)
 
     # ── SecurityMiddleware ────────────────────────────────────────────────────
     # SECURITY_SHADOW_MODE=true in ALL environments until explicitly changed.
     app.add_middleware(SecurityMiddleware)
+
+    app.add_middleware(GlobalRateLimitAndSizeMiddleware)
 
     app.add_middleware(RequestLoggingMiddleware)
 
@@ -364,9 +432,7 @@ def create_app() -> FastAPI:
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):
         logger.error(f"Unhandled exception: {type(exc).__name__}: {exc}", exc_info=True)
-        # Always return full detail — hides nothing, makes debugging possible.
-        # Sensitive info is not in exception messages (only in DB rows).
-        detail = f"{type(exc).__name__}: {str(exc)}"
+        detail = "Internal server error" if settings.is_production else f"{type(exc).__name__}: {str(exc)}"
         return JSONResponse(
             status_code=500,
             content={"detail": detail, "status_code": 500}
@@ -425,19 +491,24 @@ class _AsgiErrorCatcher:
                 f"{type(exc).__name__}: {exc}",
                 exc_info=True,
             )
-            body = (
-                f'{{"detail":"{type(exc).__name__}: '
-                + str(exc).replace('"', "'")[:300]
-                + '","status_code":500}}'
-            ).encode()
+            import re as _re
+            req_headers = dict(scope.get("headers", []))
+            origin = req_headers.get(b"origin", b"").decode("utf-8", errors="ignore")
+            allowed = settings.parsed_allowed_origins
+            origin_ok = origin in allowed or bool(_re.match(r"^https://.*\.vercel\.app$|^https://.*\.mayyanks\.app$|^http://localhost:\d+$", origin))
+            err_msg = "Internal server error" if settings.is_production else f"{type(exc).__name__}: {str(exc).replace(chr(34), chr(39))[:300]}"
+            body = f'{{"detail":"{err_msg}","status_code":500}}'.encode()
+            resp_headers = [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ]
+            if origin_ok and origin:
+                resp_headers.append((b"access-control-allow-origin", origin.encode()))
+                resp_headers.append((b"access-control-allow-credentials", b"true"))
             await send({
                 "type": "http.response.start",
                 "status": 500,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode()),
-                    (b"access-control-allow-origin", b"*"),
-                ],
+                "headers": resp_headers,
             })
             await send({"type": "http.response.body", "body": body})
 

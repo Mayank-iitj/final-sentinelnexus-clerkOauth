@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from redis.asyncio import Redis
 
 from app.api.v1.deps import get_current_active_user
+from app.core.rate_limit import safe_rate_limiter
 
 router = APIRouter(prefix="/security", tags=["security-telemetry"])
 
@@ -15,7 +16,7 @@ def get_redis(request: Request) -> Redis | None:
     return getattr(request.app.state, "redis", None)
 
 
-@router.get("/telemetry")
+@router.get("/telemetry", dependencies=[Depends(safe_rate_limiter(times=60, seconds=60))])
 async def security_telemetry(
     request: Request,
     redis: Redis | None = Depends(get_redis),

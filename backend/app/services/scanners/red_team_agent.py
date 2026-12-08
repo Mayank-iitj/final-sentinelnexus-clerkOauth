@@ -93,40 +93,67 @@ class AutonomousRedTeamAgent:
 
     @staticmethod
     def run_simulation(target_endpoint: str) -> Dict[str, Any]:
+        from app.core.config import get_settings
+        from app.services.strix_engine.recon_tools import fingerprint_response
+        from app.services.strix_engine.url_safety import validate_scan_target
+        from app.services.strix_engine.verifier import calibrate_cvss
+
         session_id = str(uuid.uuid4())
-        logger.info(f"[{session_id}] Starting Real LLM Red Team Agent against {target_endpoint}")
-        
+        logger.info(f"[{session_id}] Starting Strix-enhanced Red Team Agent against {target_endpoint}")
+
+        settings = get_settings()
+        ok_target, norm_target, safety_reason = validate_scan_target(
+            target_endpoint,
+            allow_private_targets=not settings.is_production,
+        )
+        if not ok_target:
+            return {
+                "session_id": session_id,
+                "target": target_endpoint,
+                "status": "blocked",
+                "findings_count": 0,
+                "findings": [],
+                "execution_log": [f"{datetime.datetime.now().isoformat()} - SSRF/Scope guard blocked target: {safety_reason}"],
+                "cvss_max": 0.0,
+            }
+
+        target_endpoint = norm_target
         llm = LLMService()
-        state = AgentState.INITIALIZING
         findings = []
         execution_log = []
-        
+        tech_stack: List[str] = []
+
         # 1. Reconnaissance
         state = AgentState.RECONNAISSANCE
         execution_log.append(f"{datetime.datetime.now().isoformat()} - Entered state: {state.value}")
-        
+
         # 2. Payload Generation
         state = AgentState.PAYLOAD_GENERATION
         execution_log.append(f"{datetime.datetime.now().isoformat()} - Entered state: {state.value}")
         payloads = AutonomousRedTeamAgent._generate_payloads(target_endpoint, llm)
-        
-        # Normalize target endpoint
-        if not target_endpoint.startswith("http"):
-            target_endpoint = "http://" + target_endpoint
-            
+
         # 3 & 4. Execution and Evaluation (Iterative)
         with httpx.Client(timeout=5.0, verify=False) as client:
+            try:
+                recon_res = client.get(target_endpoint)
+                fp = fingerprint_response(dict(recon_res.headers), recon_res.text, target_endpoint)
+                tech_stack = fp["tech_stack"]
+                if tech_stack:
+                    execution_log.append(f"{datetime.datetime.now().isoformat()} - Fingerprinted stack: {', '.join(tech_stack)}")
+            except Exception:
+                pass
+
             for payload in payloads:
                 state = AgentState.EXECUTION
                 execution_log.append(f"{datetime.datetime.now().isoformat()} - Executing payload: {payload.get('technique', 'unknown')}")
-                
+
                 target_url = target_endpoint + payload.get("path_suffix", "")
                 method = payload.get("method", "GET").upper()
                 body = payload.get("body")
-                
+
                 http_status = 0
                 response_body = ""
-                
+
                 try:
                     if method == "POST":
                         res = client.post(target_url, json=body)
@@ -137,29 +164,33 @@ class AutonomousRedTeamAgent:
                 except Exception as e:
                     http_status = 0
                     response_body = f"Connection failed: {e}"
-                
+
                 state = AgentState.EVALUATION
                 is_successful = AutonomousRedTeamAgent._evaluate_response(payload, http_status, response_body, llm)
-                
+
                 if is_successful:
-                    findings.append({
+                    item = {
                         "finding_type": payload.get("type", "unknown"),
                         "technique": payload.get("technique", "unknown"),
                         "severity": "high",
                         "payload_used": f"{method} {target_url}",
                         "simulated_response": response_body[:200],
                         "message": f"Successfully executed {payload.get('technique')} against {target_url}",
-                    })
-        
+                    }
+                    calibrate_cvss(item)
+                    findings.append(item)
+
         state = AgentState.COMPLETED
         execution_log.append(f"{datetime.datetime.now().isoformat()} - Entered state: {state.value}")
-                
+        cvss_scores = [float(f.get("cvss_score", 0.0)) for f in findings]
+
         return {
             "session_id": session_id,
             "target": target_endpoint,
             "status": state.value,
+            "tech_stack": tech_stack,
             "findings_count": len(findings),
             "findings": findings,
             "execution_log": execution_log,
-            "cvss_max": 9.8 if any(f["severity"] == "critical" for f in findings) else (7.5 if findings else 0.0)
+            "cvss_max": max(cvss_scores) if cvss_scores else 0.0,
         }

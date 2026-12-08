@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_active_user
+from app.core.rate_limit import safe_rate_limiter
 from app.db.database import get_db
 from app.models.scan import Scan
 from app.services.dedup import deduplicate
@@ -86,7 +87,7 @@ def _dispatch_scan(scan_type: str, content: str, target: str) -> tuple[List[dict
 
 
 # ── POST /scans  (unified entry) ───────────────────────────────────────────────
-@router.post("", response_model=ScanOut)
+@router.post("", response_model=ScanOut, dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def run_scan(
     body: ScanRequest,
     db: Session = Depends(get_db),
@@ -173,7 +174,7 @@ def run_scan(
 
 
 # Keep legacy /code endpoint for backward compatibility
-@router.post("/code", response_model=ScanOut, include_in_schema=False)
+@router.post("/code", response_model=ScanOut, include_in_schema=False, dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def scan_code_legacy(
     body: ScanRequest,
     db: Session = Depends(get_db),
@@ -251,7 +252,7 @@ def get_scan(
 
 
 # ── DELETE /scans/{id}  (archive) ─────────────────────────────────────────────
-@router.delete("/{scan_id}", status_code=204)
+@router.delete("/{scan_id}", status_code=204, dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def archive_scan(
     scan_id: str,
     db: Session = Depends(get_db),

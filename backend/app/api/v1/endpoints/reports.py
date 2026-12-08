@@ -6,15 +6,17 @@ from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_active_user
+from app.core.rate_limit import safe_rate_limiter
 from app.db.database import get_db
 from app.models.report import Report
 from app.models.scan import Scan
 from app.services.report_service import generate_report_for_scan, REPORTS_DIR
+from app.services.strix_engine.sarif import build_sarif_report
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
@@ -81,7 +83,7 @@ def _bg_generate(
 
 
 # ── POST /reports/generate/{scan_id} ─────────────────────────────────────────
-@router.post("/generate/{scan_id}", response_model=ReportOut, status_code=202)
+@router.post("/generate/{scan_id}", response_model=ReportOut, status_code=202, dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
 def generate_report(
     scan_id: str,
     background_tasks: BackgroundTasks,
@@ -229,4 +231,36 @@ def _report_to_out(r: Report) -> ReportOut:
         file_size_bytes=r.file_size_bytes,
         created_at=r.created_at.isoformat() if r.created_at else "",
         download_url=f"/api/v1/reports/{r.id}/download",
+    )
+
+
+# ── GET /reports/sarif/{scan_id} ──────────────────────────────────────────────
+@router.get("/sarif/{scan_id}", dependencies=[Depends(safe_rate_limiter(times=30, seconds=60))])
+def export_scan_sarif(
+    scan_id: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_active_user),
+):
+    """Export any completed Scan as an OASIS SARIF 2.1.0 + STRIDE document."""
+    import json
+
+    scan = db.query(Scan).filter(Scan.id == scan_id, Scan.user_id == user.id).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail="Scan not found")
+
+    try:
+        raw = json.loads(scan.result or "[]")
+        findings = raw if isinstance(raw, list) else raw.get("findings", [])
+    except Exception:
+        findings = []
+
+    for f in findings:
+        if isinstance(f, dict) and not f.get("endpoint"):
+            f["endpoint"] = scan.target
+
+    sarif = build_sarif_report(findings)
+    return JSONResponse(
+        content=sarif,
+        media_type="application/sarif+json",
+        headers={"Content-Disposition": f'attachment; filename="scan_{scan_id[:8]}.sarif.json"'},
     )
