@@ -1,4 +1,2 @@
-# Implementation Plan: Permanent Fix for CI Pytest Shutdown Segfault & API Proxy Content Decoding
-
-Synced with `artifacts/superpowers/ci_segfault_plan.md`.
-See `artifacts/superpowers/ci_segfault_plan.md` for full details across Steps 1-5 and Verification.
+# Approved Execution Pointer
+See `artifacts/superpowers/icons8_plan.md` for the active Icons8 Liquid Glass & Monochrome White migration plan.
