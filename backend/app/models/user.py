@@ -6,10 +6,10 @@ from app.models._base import MongoDoc
 
 
 class User(MongoDoc):
-    email: str
-    username: str
+    email: str = ""
+    username: str = ""
     full_name: Optional[str] = None
-    hashed_password: str
+    hashed_password: str = "!"
     is_active: bool = True
 
     avatar_url: Optional[str] = None

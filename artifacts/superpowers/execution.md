@@ -107,3 +107,24 @@
   - Wired `create_alerts_from_scan` and `mark_all_read` into `realtime_bus` and added `GET /api/v1/notifications/stream` SSE.
 - **Verification:** `python -c "... seed_demo_account ... dashboard_stats ... get_unread_count ..."`
 - **Result:** Pass (`STEP3_OK 3 {'unread': 2}`).
+
+
+## MongoDB Migration — Step 4: Main Lifespan, Health, Security Telemetry & Real-Time AppShell
+- **Files changed:** `backend/app/main.py`, `backend/app/api/v1/endpoints/risk.py`, `frontend/src/components/AppShell.tsx`
+- **What changed:**
+  - Replaced SQLAlchemy/Alembic startup & `OperationalError` in `main.py` with `mongo_manager.connect()`, 15s keepalive watchdog, `realtime_bus.start_change_stream()`, `PyMongoError` 503 handler, and MongoDB `/health` telemetry.
+  - Wired `AppShell.tsx` unread notification badge to `/api/v1/notifications/stream` SSE with polling fallback.
+- **Verification:** `TestClient(app).get('/health')`
+- **Result:** Pass (HTTP 200 `db_backend: 'mongodb'`, `db: 'ok'`).
+
+
+## MongoDB Migration — Step 5: CI, Render, Comprehensive Tests & Verification
+- **Files changed:** `.github/workflows/ci.yml`, `render.yaml`, `backend/tests/conftest.py`, `backend/tests/test_pentagi_and_security.py`, `backend/tests/test_mongodb_migration.py`, `backend/app/models/user.py`
+- **What changed:**
+  - Switched `.github/workflows/ci.yml` from Postgres/Alembic to `mongo:7` + `MONGODB_URI`.
+  - Updated `render.yaml` to `MONGODB_URI` & `MONGODB_DB_NAME` (removing Postgres & Alembic build step).
+  - Updated `conftest.py` and `test_pentagi_and_security.py` (`PyMongoError` 503 test) and added `test_mongodb_migration.py`.
+- **Verification:**
+  - `cd backend; python -X faulthandler -W default -m pytest -q` -> **165 passed in 47.65s** (exit code 0).
+  - `cd frontend; npm run lint` -> **exit code 0**.
+  - `cd frontend; npm run build` -> **exit code 0**.

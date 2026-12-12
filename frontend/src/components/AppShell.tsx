@@ -72,7 +72,7 @@ export function AppShell({ children }: PropsWithChildren) {
     return () => clearInterval(id);
   }, [isSignedIn, getToken]);
 
-  // Only poll notifications once the user is signed in (token is ready).
+  // Real-time SSE notification stream + fallback poll once signed in.
   useEffect(() => {
     if (!isSignedIn) return;
     let mounted = true;
@@ -83,8 +83,33 @@ export function AppShell({ children }: PropsWithChildren) {
       } catch {}
     };
     fetchCount();
+
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource("/api/v1/notifications/stream");
+      es.addEventListener("new_alerts", (ev) => {
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data);
+          if (mounted && typeof parsed?.data?.unread === "number") {
+            setUnread(parsed.data.unread);
+          } else {
+            fetchCount();
+          }
+        } catch {
+          fetchCount();
+        }
+      });
+      es.addEventListener("alerts_read", () => {
+        if (mounted) setUnread(0);
+      });
+    } catch {}
+
     const interval = setInterval(fetchCount, 30_000);
-    return () => { mounted = false; clearInterval(interval); };
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+      if (es) es.close();
+    };
   }, [isSignedIn]);
 
   useEffect(() => { setMobileOpen(false); }, [pathname]);

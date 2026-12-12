@@ -4,7 +4,7 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.api.v1.deps import get_current_active_user
 from app.core.rate_limit import safe_rate_limiter
@@ -30,7 +30,7 @@ class RiskOut(BaseModel):
 
 
 @router.post("/score", response_model=List[RiskOut], dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
-def score_findings(body: List[FindingIn], db: Session = Depends(get_db), user=Depends(get_current_active_user)):
+def score_findings(body: List[FindingIn], db: Database = Depends(get_db), user=Depends(get_current_active_user)):
     if not body:
         raise HTTPException(status_code=400, detail="No findings provided")
 

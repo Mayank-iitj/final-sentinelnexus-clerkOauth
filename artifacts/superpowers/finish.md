@@ -55,3 +55,27 @@
 - **Major:** `balanced-calf-92.clerk... 403` originates from Clerk's hosted dev Frontend API (`*.clerk.accounts.dev`); ensure Vercel `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` / Render `CLERK_*` match an active Clerk instance allowed on your deployed domain.
 - **Minor:** Linux Python 3.11 + live Postgres/Redis teardown behavior cannot be natively executed inside Windows; verified locally with loop-isolation tests and hardened CI with `python -X faulthandler` so GitHub Actions confirms Linux runtime behavior on push.
 - **Nit:** `dash` / `pytest-asyncio` internal site-package Python 3.14 deprecation notices remain inside external packages.
+
+
+---
+
+# Finish Summary: Real-Time, Always-Up MongoDB Database Migration
+
+## Verification Commands & Results (Post-Final Edit)
+1. `rg -n "sqlalchemy|psycopg2|alembic" backend/app`:
+   - **Result:** Clean (0 matches in `backend/app`).
+2. `cd backend; python -X faulthandler -W default -m pytest -q`:
+   - **Result:** **165 passed in 47.65s** (exit code `0`), including `test_mongodb_migration.py` (health, partial unique OAuth index, end-to-end CRUD/scan/alert/report/governance/trust/PayU flows, real-time `RealtimeMongoBus` SSE delivery, `PyMongoError` 503 handler).
+3. `cd frontend; npm run lint` & `cd frontend; npm run build`:
+   - **Result:** Both exited `0`.
+
+## Summary of Changes
+- **Always-Up MongoDB Engine (`backend/app/db/mongo.py`, `backend/app/db/database.py`, `backend/app/core/config.py`)**: Pooled `MongoClient` (`maxPoolSize=50`, `minPoolSize=5`, `heartbeatFrequencyMS=5000`, `retryWrites=True`, `retryReads=True`), automatic index creation across all 13 collections (with partial-unique OAuth index), and 15s keepalive/auto-reconnect watchdog thread.
+- **Real-Time Bus & Change Streams (`backend/app/db/realtime.py`, `notifications.py`, `AppShell.tsx`)**: Hybrid in-process/Redis SSE + replica-set MongoDB Change Stream watcher (`db.watch(full_document="updateLookup")` with resume tokens), `GET /api/v1/notifications/stream` SSE, `GET /api/v1/security/db-status`, and live `AppShell.tsx` notification bell subscription.
+- **Models, Endpoints, Services, CI & Render**: Migrated all 13 models (`backend/app/models/*.py`), `repositories.py`, all 19 DB endpoints/services, `main.py` lifespan + `/health` + `PyMongoError` `503` handler, `.github/workflows/ci.yml` (`mongo:7`), and `render.yaml` (`MONGODB_URI`).
+
+## Review Pass (Blocker / Major / Minor / Nit)
+- **Blocker:** None in repo code. Live Render deployment requires **`MONGODB_URI`** (e.g. MongoDB Atlas `mongodb+srv://...`) and **`MONGODB_DB_NAME`** set in Render Dashboard Environment Variables (and remove the stale Supabase `DATABASE_URL` if still present).
+- **Major:** Local Windows `pytest` ran against `mongomock` (since no local `mongod` is running); `.github/workflows/ci.yml` will exercise real `mongo:7` on push. Change Streams (`db.watch()`) activate automatically when connected to a replica-set MongoDB Atlas cluster and fall back to in-process/Redis SSE on standalone `mongod`.
+- **Minor:** Legacy `backend/alembic/` migration history files remain unused on disk and can be deleted later if desired.
+- **Nit:** None.

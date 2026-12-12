@@ -193,8 +193,7 @@ async def test_limiter_and_sse_redis_loop_isolation(tmp_path: Path):
 
 
 def test_db_operational_error_returns_sanitized_503(client):
-    from fastapi.testclient import TestClient
-    from sqlalchemy.exc import OperationalError
+    from pymongo.errors import PyMongoError
     from app.db.database import get_db
     from app.main import app
 
@@ -203,7 +202,7 @@ def test_db_operational_error_returns_sanitized_503(client):
         base = base.app
 
     def _broken_db():
-        raise OperationalError("SELECT 1", {}, Exception("sensitive-db-tenant.supabase.com"))
+        raise PyMongoError("sensitive-atlas-cluster.mongodb.net unreachable")
 
     prev = base.dependency_overrides.get(get_db)
     base.dependency_overrides[get_db] = _broken_db
@@ -212,7 +211,7 @@ def test_db_operational_error_returns_sanitized_503(client):
         assert res.status_code == 503
         body = res.json()
         assert body["detail"] == "Database service temporarily unavailable"
-        assert "supabase" not in res.text
+        assert "mongodb.net" not in res.text
     finally:
         if prev is not None:
             base.dependency_overrides[get_db] = prev

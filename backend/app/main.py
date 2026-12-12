@@ -20,13 +20,14 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
-from sqlalchemy.exc import OperationalError
+from pymongo.errors import PyMongoError
 
 from app.api.v1.api import api_router
 from app.middleware.security_middleware import SecurityMiddleware
 from app.core.config import get_settings
 from app.core.rate_limit import mark_limiter_ready, reset_limiter_ready
-from app.db.database import engine
+from app.db.mongo import mongo_manager
+from app.db.realtime import realtime_bus
 
 settings = get_settings()
 
@@ -208,69 +209,18 @@ def create_app() -> FastAPI:
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """Modern FastAPI lifespan — replaces the deprecated @app.on_event pattern."""
+    """Modern FastAPI lifespan managing MongoDB pool/watchdog, Change Streams, and Redis."""
     # ── Startup ────────────────────────────────────────────────────────────────
-    # Run Alembic migrations to HEAD on every startup.
-    # Entire block is non-fatal — a DB connection failure must NEVER crash workers.
-    from alembic.config import Config
-    from alembic import command as alembic_command
-
-    # Resolve alembic.ini relative to the backend package, not the process CWD.
-    # "alembic.ini" only worked if the server happened to be started from
-    # backend/; under any other CWD Alembic silently loaded nothing, migrations
-    # were skipped, and the schema drifted from the models.
-    from pathlib import Path
-
-    _backend_root = Path(__file__).resolve().parent.parent
-    alembic_cfg = Config(str(_backend_root / "alembic.ini"))
-    alembic_cfg.set_main_option("script_location", str(_backend_root / "alembic"))
     try:
-        alembic_command.upgrade(alembic_cfg, "head")
-        logger.info("Database migrations applied successfully (alembic upgrade head)")
-    except Exception as alembic_err:
-        logger.warning(f"Alembic upgrade skipped or failed (non-fatal): {str(alembic_err).splitlines()[0]}")
-        # Fallback: attempt create_all — also non-fatal
-        try:
-            from app.db.database import Base
-            from app.models import governance, threat, scan, project, alert, report  # noqa: F401
-            Base.metadata.create_all(bind=engine)
-            logger.info("Database tables ensured via create_all fallback")
-        except Exception as create_err:
-            logger.warning(f"create_all fallback also failed (non-fatal): {str(create_err).splitlines()[0]}")
-
-    # ── Schema safety net ──────────────────────────────────────────────────
-    # Idempotently add columns that were introduced in migration dcce824fc07a
-    # but may not exist if Alembic failed or was bypassed.  PostgreSQL's
-    # IF NOT EXISTS makes these no-ops when already present.
-    _schema_patches = [
-        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS trust_score INTEGER",
-        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS compliance_frameworks JSONB",
-        "ALTER TABLE scans ADD COLUMN IF NOT EXISTS metadata JSON DEFAULT '{}'",
-        "ALTER TABLE projects ADD COLUMN IF NOT EXISTS metadata JSON DEFAULT '{}'",
-        "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS metadata JSON DEFAULT '{}'",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_tier VARCHAR(50) NOT NULL DEFAULT 'free'",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(2048)",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_provider VARCHAR(32)",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_provider_id VARCHAR(255)",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_provider2 VARCHAR(32)",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_provider_id2 VARCHAR(255)",
-    ]
-    try:
-        with engine.begin() as conn:
-            for patch_sql in _schema_patches:
-                try:
-                    conn.exec_driver_sql(patch_sql)
-                except Exception as col_err:
-                    # Column may already exist with different constraints — skip
-                    logger.debug(f"Schema patch skipped: {str(col_err).splitlines()[0]}")
-        logger.info("Schema safety patches applied")
-    except Exception as patch_err:
-        logger.warning(f"Schema safety patches failed (non-fatal): {str(patch_err).splitlines()[0]}")
+        db = mongo_manager.connect()
+        mongo_manager.start_watchdog(interval_s=15.0)
+        realtime_bus.start_change_stream(db)
+        logger.info(f"MongoDB connected ({mongo_manager.health_status()['mode']}) with keepalive watchdog")
+    except Exception as mongo_err:
+        logger.warning(f"MongoDB startup connect failed (watchdog will retry): {str(mongo_err).splitlines()[0]}")
+        mongo_manager.start_watchdog(interval_s=15.0)
 
     try:
-        # Redis (shared)
-        # Timeouts matter for a managed/remote Redis: without them a network
-        # black-hole hangs startup indefinitely and the deploy never goes live.
         redis: Redis = redis_from_url(
             settings.REDIS_URL,
             encoding="utf-8",
@@ -291,14 +241,6 @@ async def _lifespan(app: FastAPI):
         logger.warning(f"Failed to connect to Redis. Rate limiting/cache disabled. {str(e).splitlines()[0]}")
         app.state.redis = None
 
-    # DB connectivity sanity check — non-fatal, logs warning on failure
-    try:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("SELECT 1")
-        logger.info("Database connection verified")
-    except Exception as e:
-        logger.warning(f"DB sanity check failed (non-fatal, will retry on first request): {str(e).splitlines()[0]}")
-
     logger.info("startup complete")
 
     yield  # ── application runs ──────────────────────────────────────────────
@@ -310,6 +252,7 @@ async def _lifespan(app: FastAPI):
 
         await get_run_store().aclose()
         await get_flow_store().aclose()
+        await realtime_bus.aclose()
     except Exception as drain_err:
         logger.debug(f"Store drain on shutdown skipped: {drain_err}")
 
@@ -329,7 +272,7 @@ async def _lifespan(app: FastAPI):
         app.state.redis = None
 
     try:
-        engine.dispose()
+        mongo_manager.close()
     except Exception:
         pass
 
@@ -390,15 +333,10 @@ def create_app() -> FastAPI:
         db_ok = True
         redis_ok = True
 
-        # DB — critical.
-        try:
-            with engine.connect() as conn:
-                conn.exec_driver_sql("SELECT 1")
-            db = "ok"
-        except Exception as exc:
-            logger.error(f"Health check: database unreachable: {exc}")
-            db = "error"
-            db_ok = False
+        # DB — critical (MongoDB ping).
+        db_ok = mongo_manager.ping()
+        db_st = mongo_manager.health_status()
+        db = "ok" if db_ok else "error"
 
         # Redis — non-critical.
         try:
@@ -427,6 +365,9 @@ def create_app() -> FastAPI:
             content={
                 "status": status_str,
                 "db": db,
+                "db_backend": "mongodb",
+                "db_mode": db_st["mode"],
+                "db_latency_ms": db_st["latency_ms"],
                 "redis": redis_status,
                 "llm": llm,
                 "env": settings.ENV,
@@ -456,9 +397,9 @@ def create_app() -> FastAPI:
             }
         )
 
-    @app.exception_handler(OperationalError)
-    async def db_operational_exception_handler(request: Request, exc: OperationalError):
-        logger.error(f"Database connectivity error on {request.url.path}: {type(exc).__name__}")
+    @app.exception_handler(PyMongoError)
+    async def db_operational_exception_handler(request: Request, exc: PyMongoError):
+        logger.error(f"MongoDB connectivity error on {request.url.path}: {type(exc).__name__}")
         return JSONResponse(
             status_code=503,
             content={"detail": "Database service temporarily unavailable", "status_code": 503},
