@@ -18,6 +18,10 @@ def test_azure_postgres_url_normalization():
         "postgresql+psycopg2://user:pass@myserver.postgres.database.azure.com:5432/db?sslmode=verify-full"
     )
 
+    # Quoted URL and unresolved template placeholder handling
+    assert Settings.normalize_database_url(f'"{azure_raw}"', is_production=True) == norm
+    assert Settings.normalize_database_url("{{DATABASE_URL}}", is_production=True) == ""
+
     # Production requires non-empty DATABASE_URL
     assert Settings.normalize_database_url("", is_production=True) == ""
     assert Settings.normalize_database_url("", is_production=False).startswith("sqlite:///")

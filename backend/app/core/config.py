@@ -127,8 +127,8 @@ class Settings(BaseSettings):
 
     @staticmethod
     def normalize_database_url(raw_url: str, *, is_production: bool = False) -> str:
-        url = (raw_url or "").strip()
-        if not url:
+        url = (raw_url or "").strip().strip('"').strip("'").strip()
+        if not url or url.startswith("{{"):
             return "" if is_production else "sqlite:///./sentinel_nexus.db"
 
         if url.startswith("postgres://"):
