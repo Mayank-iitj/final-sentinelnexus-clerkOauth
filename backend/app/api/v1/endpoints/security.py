@@ -91,12 +91,11 @@ async def security_telemetry(
 
 @router.get("/db-status", dependencies=[Depends(safe_rate_limiter(times=30, seconds=60))])
 def database_realtime_status(user=Depends(get_current_active_user)) -> Dict[str, Any]:
-    """Return live MongoDB pool, keepalive watchdog, and real-time Change Stream status."""
-    from app.db.mongo import mongo_manager
+    """Return live Azure PostgreSQL pool, SSL, and real-time LISTEN/NOTIFY status."""
+    from app.db.database import db_health_status
     from app.db.realtime import realtime_bus
 
-    mongo_manager.ping()
     return {
-        "mongodb": mongo_manager.health_status(),
+        "database": db_health_status(),
         "realtime": realtime_bus.status(),
     }

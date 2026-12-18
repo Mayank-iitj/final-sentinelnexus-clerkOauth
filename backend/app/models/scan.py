@@ -1,31 +1,41 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Dict, Optional
+import uuid
+from datetime import datetime, timezone
 
-from pydantic import Field
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 
-from app.models._base import MongoDoc, utcnow
+from app.db.database import Base
 
 
-class Scan(MongoDoc):
-    created_at: datetime = Field(default_factory=utcnow)
-    user_id: Optional[str] = None
-    project_id: Optional[str] = None
+class Scan(Base):
+    __tablename__ = "scans"
 
-    target: str
-    scan_type: str = "code"
-    status: str = "queued"
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
-    pii_risk_score: int = 0
-    risk_level: str = "low"
-    cvss_max_score: Optional[float] = None
-    finding_count: int = 0
-    duration_ms: Optional[int] = None
+    # Who & where
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    project_id = Column(String(36), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True)
 
-    trust_score: Optional[int] = None
-    compliance_frameworks: Optional[Dict[str, Any]] = None
+    target = Column(String(2048), nullable=False)       # repo URL / file name / snippet label
+    scan_type = Column(String(16), nullable=False, default="code")  # code | prompt | text
+    status = Column(String(32), nullable=False, default="queued")   # queued | running | completed | failed
 
-    is_archived: bool = False
-    meta: Dict[str, Any] = Field(default_factory=dict)
-    result: Optional[str] = None
+    # Scoring
+    pii_risk_score = Column(Integer, nullable=False, default=0)     # 0-100 weighted score
+    risk_level = Column(String(16), nullable=False, default="low")  # low|medium|high|critical
+    cvss_max_score = Column(Float, nullable=True)                   # Highest CVSS v3.1 score in this scan
+    finding_count = Column(Integer, default=0, nullable=False)
+    duration_ms = Column(Integer, nullable=True)
+
+    trust_score = Column(Integer, nullable=True) # 0-1000 AI Trust Score
+    compliance_frameworks = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True) # E.g. {"SOC2": "pass"}
+
+    is_archived = Column(Boolean, default=False, nullable=False)
+
+    # Avoid naming the ORM attribute "metadata" (it collides with SQLAlchemy's metadata).
+    meta = Column("metadata", JSON, default=dict, nullable=False)
+    result = Column(Text, nullable=True)  # JSON string – full findings list
+

@@ -6,14 +6,11 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from pymongo import DESCENDING
-from pymongo.database import Database
+from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_active_user
 from app.core.rate_limit import safe_rate_limiter
 from app.db.database import get_db
-from app.db.repositories import count_docs, find_many_docs, find_one_doc, insert_doc, update_one_doc
-from app.models.project import Project
 from app.models.scan import Scan
 from app.services.dedup import deduplicate
 from app.services.notification_service import create_alerts_from_scan
@@ -93,7 +90,7 @@ def _dispatch_scan(scan_type: str, content: str, target: str) -> tuple[List[dict
 @router.post("", response_model=ScanOut, dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def run_scan(
     body: ScanRequest,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
     from app.core.subscription import get_user_limits
@@ -101,8 +98,8 @@ def run_scan(
 
     limits = get_user_limits(user.subscription_tier)
     thirty_days_ago = datetime.now(timezone.utc) - timedelta(days=30)
-    recent_scans = count_docs(db, "scans", {"user_id": user.id, "created_at": {"$gte": thirty_days_ago}})
-
+    recent_scans = db.query(Scan).filter(Scan.user_id == user.id, Scan.created_at >= thirty_days_ago).count()
+    
     if recent_scans >= limits["scans_month"]:
         raise HTTPException(status_code=403, detail="Monthly scan limit reached. Please upgrade your plan to run more scans.")
 
@@ -118,9 +115,15 @@ def run_scan(
     cvss_scores = [f.get("cvss_score", 0.0) for f in findings if f.get("cvss_score") is not None]
     cvss_max = max(cvss_scores) if cvss_scores else None
 
+    # Validate project_id belongs to user (if provided)
     project_id: Optional[str] = None
     if body.project_id:
-        proj = find_one_doc(db, "projects", Project, {"id": body.project_id, "owner_id": user.id, "is_archived": False})
+        from app.models.project import Project
+        proj = db.query(Project).filter(
+            Project.id == body.project_id,
+            Project.owner_id == user.id,
+            Project.is_archived == False,  # noqa: E712
+        ).first()
         if proj is None:
             raise HTTPException(status_code=404, detail="Project not found")
         project_id = proj.id
@@ -139,8 +142,11 @@ def run_scan(
         result=json.dumps({"findings": findings, "score": score}),
         meta={"engine": f"{body.scan_type}_scanner_v2", "finding_count": len(findings)},
     )
-    insert_doc(db, "scans", scan)
+    db.add(scan)
+    db.commit()
+    db.refresh(scan)
 
+    # Auto-notifications for high/critical findings
     if findings:
         create_alerts_from_scan(
             db,
@@ -151,6 +157,7 @@ def run_scan(
             threshold_severity="high",
         )
 
+    # Update project stats
     if project_id:
         _update_project_stats(db, project_id=project_id, findings=findings, risk_level=risk_level)
 
@@ -166,10 +173,11 @@ def run_scan(
     )
 
 
+# Keep legacy /code endpoint for backward compatibility
 @router.post("/code", response_model=ScanOut, include_in_schema=False, dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def scan_code_legacy(
     body: ScanRequest,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
     body_dict = body.model_dump()
@@ -177,6 +185,7 @@ def scan_code_legacy(
     return run_scan(ScanRequest(**body_dict), db=db, user=user)
 
 
+# ── GET /scans  (list with filters) ──────────────────────────────────────────
 @router.get("", tags=["scans"])
 def list_scans(
     scan_type: Optional[str] = Query(default=None, pattern="^(code|prompt|text)$"),
@@ -184,26 +193,18 @@ def list_scans(
     risk_level: Optional[str] = Query(default=None),
     limit: int = Query(default=20, le=100),
     offset: int = Query(default=0, ge=0),
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    query: dict = {"user_id": user.id, "is_archived": False}
+    q = db.query(Scan).filter(Scan.user_id == user.id, Scan.is_archived == False)  # noqa: E712
     if scan_type:
-        query["scan_type"] = scan_type
+        q = q.filter(Scan.scan_type == scan_type)
     if project_id:
-        query["project_id"] = project_id
+        q = q.filter(Scan.project_id == project_id)
     if risk_level:
-        query["risk_level"] = risk_level
-    total = count_docs(db, "scans", query)
-    scans = find_many_docs(
-        db,
-        "scans",
-        Scan,
-        query,
-        sort=[("created_at", DESCENDING)],
-        skip=offset,
-        limit=limit,
-    )
+        q = q.filter(Scan.risk_level == risk_level)
+    total = q.count()
+    scans = q.order_by(Scan.created_at.desc()).offset(offset).limit(limit).all()
     return {
         "total": total,
         "items": [
@@ -223,13 +224,14 @@ def list_scans(
     }
 
 
+# ── GET /scans/{id}  (detail) ─────────────────────────────────────────────────
 @router.get("/{scan_id}")
 def get_scan(
     scan_id: str,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    scan = find_one_doc(db, "scans", Scan, {"id": scan_id, "user_id": user.id})
+    scan = db.query(Scan).filter(Scan.id == scan_id, Scan.user_id == user.id).first()
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
     result = json.loads(scan.result or "{}")
@@ -249,33 +251,30 @@ def get_scan(
     }
 
 
+# ── DELETE /scans/{id}  (archive) ─────────────────────────────────────────────
 @router.delete("/{scan_id}", status_code=204, dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
 def archive_scan(
     scan_id: str,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    scan = find_one_doc(db, "scans", Scan, {"id": scan_id, "user_id": user.id})
+    scan = db.query(Scan).filter(Scan.id == scan_id, Scan.user_id == user.id).first()
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
-    update_one_doc(db, "scans", {"id": scan_id, "user_id": user.id}, {"is_archived": True})
+    scan.is_archived = True
+    db.commit()
     return None
 
 
-def _update_project_stats(db: Database, *, project_id: str, findings: list, risk_level: str) -> None:
-    proj = find_one_doc(db, "projects", Project, {"id": project_id})
+def _update_project_stats(db: Session, *, project_id: str, findings: list, risk_level: str) -> None:
+    from app.models.project import Project
+    proj = db.query(Project).filter(Project.id == project_id).first()
     if not proj:
         return
+    proj.scan_count = (proj.scan_count or 0) + 1
     high_crit = sum(1 for f in findings if f.get("severity") in ("high", "critical"))
+    proj.open_finding_count = (proj.open_finding_count or 0) + high_crit
     _risk_ord = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-    new_risk = risk_level if _risk_ord.get(risk_level, 0) > _risk_ord.get(proj.risk_level, 0) else proj.risk_level
-    update_one_doc(
-        db,
-        "projects",
-        {"id": project_id},
-        {
-            "scan_count": (proj.scan_count or 0) + 1,
-            "open_finding_count": (proj.open_finding_count or 0) + high_crit,
-            "risk_level": new_risk,
-        },
-    )
+    if _risk_ord.get(risk_level, 0) > _risk_ord.get(proj.risk_level, 0):
+        proj.risk_level = risk_level
+    db.commit()

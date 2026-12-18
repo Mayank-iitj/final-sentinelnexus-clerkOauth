@@ -39,12 +39,18 @@ export default function PricingPage() {
         <div className="grid gap-6 lg:grid-cols-3 max-w-5xl mx-auto">
           {plans.map((plan) => (
             <Reveal key={plan.tier}>
-              <div className={`glass-card glare-hover relative rounded-2xl p-7 h-full flex flex-col ${plan.popular ? "violet-glow border-violet-400/45" : ""}`}>
-                {plan.popular && <span className="absolute -top-3 left-6 rounded-full bg-violet-600 px-3 py-1 text-xs font-semibold">Most Popular</span>}
-                <h3 className="text-xl font-semibold">{plan.tier}</h3>
-                <div className="mt-3"><span className="font-display text-4xl font-bold">{plan.price}</span><span className="text-sm text-gray-400 ml-1">{plan.period}</span></div>
-                <ul className="mt-6 space-y-2.5 text-sm text-gray-300 flex-1">{plan.details.map((d) => (<li key={d} className="flex items-center gap-2"><span className="text-violet-300">✓</span><span>{d}</span></li>))}</ul>
-                <Link href={plan.checkoutUrl} className={`w-full mt-6 inline-flex justify-center rounded-full px-5 py-2.5 text-sm font-semibold transition ${plan.popular ? "bg-violet-600 text-white hover:bg-violet-500 hover:shadow-[0_0_30px_rgba(139,92,246,.4)]" : "border border-white/20 text-gray-200 hover:border-violet-400 hover:text-white"}`}>{plan.cta}</Link>
+              <div className="relative h-full">
+                {plan.popular && (
+                  <span className="absolute -top-3.5 left-1/2 -translate-x-1/2 z-10 whitespace-nowrap rounded-full bg-violet-600 px-3.5 py-1 text-xs font-semibold text-white shadow-lg shadow-violet-600/30">
+                    Most Popular
+                  </span>
+                )}
+                <div className={`glass-card glare-hover relative rounded-2xl p-7 h-full flex flex-col ${plan.popular ? "violet-glow border-violet-400/45" : ""}`}>
+                  <h3 className="text-xl font-semibold">{plan.tier}</h3>
+                  <div className="mt-3"><span className="font-display text-4xl font-bold">{plan.price}</span><span className="text-sm text-gray-400 ml-1">{plan.period}</span></div>
+                  <ul className="mt-6 space-y-2.5 text-sm text-gray-300 flex-1">{plan.details.map((d) => (<li key={d} className="flex items-center gap-2"><span className="text-violet-300">✓</span><span>{d}</span></li>))}</ul>
+                  <Link href={plan.checkoutUrl} className={`w-full mt-6 inline-flex justify-center rounded-full px-5 py-2.5 text-sm font-semibold transition ${plan.popular ? "bg-violet-600 text-white hover:bg-violet-500 hover:shadow-[0_0_30px_rgba(139,92,246,.4)]" : "border border-white/20 text-gray-200 hover:border-violet-400 hover:text-white"}`}>{plan.cta}</Link>
+                </div>
               </div>
             </Reveal>
           ))}

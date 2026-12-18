@@ -5,13 +5,12 @@ import json
 import os
 import urllib.error
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from app.api.v1.endpoints import projects as projects_ep
-from app.db.database import get_db_handle
-from app.db.repositories import find_many_docs, find_one_doc
+from app.db.database import SessionLocal
 from app.models.project import Project
 from app.models.scan import Scan
 
@@ -85,8 +84,20 @@ def test_list_github_repos_not_connected_returns_400(client, monkeypatch):
 @pytest.fixture(autouse=True)
 def _clean_test_projects():
     yield
-    db = get_db_handle()
-    db["projects"].delete_many({"name": {"$in": ["Blank Project", "Acme Private Repo", "Private Scan Target"]}})
+    db = SessionLocal()
+    try:
+        projs = (
+            db.query(Project)
+            .filter(Project.name.in_(["Blank Project", "Acme Private Repo", "Private Scan Target"]))
+            .all()
+        )
+        pids = [p.id for p in projs]
+        if pids:
+            db.query(Scan).filter(Scan.project_id.in_(pids)).delete(synchronize_session=False)
+            db.query(Project).filter(Project.id.in_(pids)).delete(synchronize_session=False)
+            db.commit()
+    finally:
+        db.close()
 
 
 def test_trigger_project_webhook_requires_github_url(client):
@@ -153,7 +164,7 @@ def test_process_github_webhook_uses_askpass_and_persists_scan(client):
 
     with patch("subprocess.run", side_effect=fake_run):
         projects_ep.process_github_webhook(
-            get_db_handle,
+            SessionLocal,
             pid,
             "https://github.com/acme/secret-repo",
             github_token="gho_private_test_token",
@@ -162,15 +173,17 @@ def test_process_github_webhook_uses_askpass_and_persists_scan(client):
     assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
     assert captured["env"]["SENTINEL_GIT_TOKEN"] == "gho_private_test_token"
     assert "gho_private_test_token" not in " ".join(captured["cmd"])
-    # Temporary askpass helper must be cleaned up
     assert not os.path.exists(captured["env"]["GIT_ASKPASS"])
 
-    db = get_db_handle()
-    scans = find_many_docs(db, "scans", Scan, {"project_id": pid})
-    assert len(scans) == 1
-    assert scans[0].target == "https://github.com/acme/secret-repo"
-    assert scans[0].finding_count >= 1
+    db = SessionLocal()
+    try:
+        scans = db.query(Scan).filter(Scan.project_id == pid).all()
+        assert len(scans) == 1
+        assert scans[0].target == "https://github.com/acme/secret-repo"
+        assert scans[0].finding_count >= 1
 
-    updated_proj = find_one_doc(db, "projects", Project, {"id": pid})
-    assert updated_proj is not None
-    assert updated_proj.scan_count == 1
+        updated_proj = db.query(Project).filter(Project.id == pid).first()
+        assert updated_proj is not None
+        assert updated_proj.scan_count == 1
+    finally:
+        db.close()

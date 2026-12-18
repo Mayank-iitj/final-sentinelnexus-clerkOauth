@@ -157,3 +157,41 @@
 - **What changed:** Added unit/integration tests covering `list_github_repos` (200 & 400 not-connected), `trigger_project_webhook` (400 missing URL & 200 queued scan with token), and `process_github_webhook` (`GIT_ASKPASS` private repo clone without token leakage + scan persistence).
 - **Verification:** `cd backend; python -m pytest tests/test_github_import.py tests/test_mongodb_migration.py tests/test_pentagi_and_security.py -q`
 - **Result:** `16 passed in 15.57s`.
+
+## Azure Migration Step 1: Dependencies, Config, and Azure PostgreSQL Engine
+- **Files changed:** `backend/requirements.txt`, `backend/app/core/config.py`, `backend/app/db/database.py`, `render.yaml`, `.github/workflows/ci.yml`
+- **What changed:**
+  - Replaced `pymongo`/`dnspython`/`mongomock` with `sqlalchemy>=2.0.30`, `alembic>=1.13.1`, `psycopg2-binary>=2.9.9`.
+  - Added `normalize_database_url` and `active_database_url` in `config.py` enforcing `postgresql+psycopg2://` and `sslmode=require` for Azure Flexible Server (`*.postgres.database.azure.com`).
+  - Rebuilt `database.py` around SQLAlchemy `create_engine(pool_pre_ping=True, pool_recycle=1800)` + `ping_db()` + `db_health_status()`.
+  - Updated `render.yaml` and `.github/workflows/ci.yml` to use PostgreSQL (`DATABASE_URL`).
+- **Verification:** `py_compile` + `sqlalchemy` / `psycopg2` import check.
+- **Result:** Passed.
+
+## Azure Migration Step 2: SQLAlchemy Models, PostgreSQL Real-Time Bus, and App Startup
+- **Files changed:** `backend/app/models/*` (restored from `53607a7`), `backend/app/db/realtime.py`, `backend/app/main.py`, removed `backend/app/db/mongo.py` & `backend/app/db/repositories.py`
+- **What changed:**
+  - Restored SQLAlchemy ORM models and removed MongoDB manager/repository modules.
+  - Replaced MongoDB Change Streams in `realtime.py` with `RealtimePostgresBus` (`LISTEN/NOTIFY` + in-process SSE broadcast + SQLite fallback).
+  - Updated `main.py` lifespan, `/health` (`db_backend`, `db_mode`, `db_ssl`, `db_latency_ms`), and `OperationalError` 503 handler.
+- **Verification:** `py_compile` + `import app.models`
+- **Result:** Passed.
+
+## Azure Migration Step 3: Migrate Services & API Endpoints to SQLAlchemy
+- **Files changed:** `backend/app/api/v1/deps.py`, `backend/app/services/*`, `backend/app/api/v1/endpoints/*`
+- **What changed:**
+  - Restored SQLAlchemy `Session` implementations across `deps.py`, services, and endpoints.
+  - Updated `notification_service.py` and `notifications.py` to use SQLAlchemy `Session` while keeping `realtime_bus` SSE push/stream.
+  - Updated `security.py` `/db-status` to report `db_health_status()` + `realtime_bus.status()`.
+  - Updated `projects.py` to SQLAlchemy `Session` while preserving `_get_clerk_github_token`, `_create_git_askpass_helper` private repo cloning, and `github_webhook`.
+- **Verification:** `rg -n "pymongo|mongo_manager|find_one_doc|insert_doc|update_one_doc|count_docs|find_many_docs|MONGODB_URI" backend/app/`
+- **Result:** Passed (0 matches).
+
+## Azure Migration Step 4: Update Tests & Verify Full Suite
+- **Files changed:** `backend/tests/conftest.py`, `backend/tests/test_pentagi_and_security.py`, `backend/tests/test_github_import.py`, `backend/tests/test_azure_postgres_migration.py`, removed `backend/tests/test_mongodb_migration.py`, updated `backend/app/models/scan.py` (`JSON().with_variant(JSONB(), "postgresql")`)
+- **What changed:**
+  - Restored SQLAlchemy `conftest.py` and `test_pentagi_and_security.py`.
+  - Added `StaticPool` for `sqlite:///:memory:` in `database.py` and `with_variant(JSONB(), "postgresql")` on `Scan.compliance_frameworks`.
+  - Updated `test_github_import.py` to SQLAlchemy `SessionLocal` and added `test_azure_postgres_migration.py`.
+- **Verification:** `cd backend; python -m pytest -q` and `rg -n "pymongo|mongomock|MONGODB_URI" backend/`
+- **Result:** `170 passed in 15.88s` and `0` MongoDB references in `backend/`.

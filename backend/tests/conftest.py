@@ -1,8 +1,6 @@
 import os
 
-os.environ.setdefault("TESTING", "1")
-os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017/sentinel_nexus")
-os.environ.setdefault("MONGODB_DB_NAME", "sentinel_nexus")
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 os.environ.setdefault("SECRET_KEY", "test-secret-key")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key")
@@ -19,11 +17,13 @@ def _override_redis():
             return True
 
         async def aclose(self):
+            # Match the Redis.asyncio interface used in app.shutdown.
             return None
 
     return DummyRedis()
 
 
+# Traverse middlewares to find the base FastAPI app
 base_app = app
 while not hasattr(base_app, "state") and hasattr(base_app, "app"):
     base_app = base_app.app
@@ -32,6 +32,7 @@ base_app.state.redis = _override_redis()
 
 
 def pytest_sessionstart(session):
+    # in tests we don't run Alembic; health endpoint uses engine to SELECT 1
     pass
 
 
@@ -47,13 +48,12 @@ def client():
 def pytest_sessionfinish(session, exitstatus):
     import gc
     from app.core.rate_limit import reset_limiter_ready
-    from app.db.mongo import mongo_manager
-    from app.db.realtime import realtime_bus
+    from app.db.database import engine
 
     reset_limiter_ready()
     try:
-        realtime_bus.stop_change_stream()
-        mongo_manager.close()
+        engine.dispose()
     except Exception:
         pass
     gc.collect()
+

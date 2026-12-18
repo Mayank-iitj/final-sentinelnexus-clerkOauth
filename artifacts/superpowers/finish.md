@@ -1,29 +1,28 @@
-# Finish Summary — GitHub Repo Import Operational Fix
+# Finish Summary — Remove MongoDB & Migrate to Azure Database for PostgreSQL
 
 ## Summary of Changes
-1. **Dockerfiles (`Dockerfile`, `backend/Dockerfile`, `docker/Dockerfile.backend`):**
-   - Installed `git` and `ca-certificates` in the runtime images so `process_github_webhook` can clone repositories in production containers.
-2. **Backend GitHub Import & Clone Pipeline (`backend/app/api/v1/endpoints/projects.py`):**
-   - Extracted `_get_clerk_github_token(user, required=...)` to handle Clerk `oauth_github` token lookup and map 400/404/422 responses cleanly to `400 GitHub account not connected`.
-   - Added `_create_git_askpass_helper()` + `GIT_TERMINAL_PROMPT=0` in `process_github_webhook` so private GitHub repositories can be cloned using the user's Clerk OAuth token without putting the token in CLI args, logs, or `Scan.target`.
-   - Updated `trigger_project_webhook` to resolve the user's GitHub OAuth token when available and pass it to `process_github_webhook`.
-3. **Frontend GitHub Import Flow (`frontend/src/lib/api.ts`, `frontend/src/app/projects/page.tsx`):**
-   - Added `triggerProjectWebhook(projectId)` in `frontend/src/lib/api.ts`.
-   - Updated `frontend/src/app/projects/page.tsx` to automatically call `triggerProjectWebhook(proj.project_id)` after `createProject` on the `github` tab, and to surface 5xx/503/network errors in `reposError` instead of masking them as `"GitHub is not connected"`.
-4. **Tests (`backend/tests/test_github_import.py`):**
-   - Added 5 tests covering Clerk OAuth repo listing, error mapping, webhook scan queuing, and `GIT_ASKPASS` private repo cloning + cleanup.
+1. **Dependencies, Config & Engine:**
+   - `backend/requirements.txt`: Replaced `pymongo`, `dnspython`, and `mongomock` with `sqlalchemy>=2.0.30`, `alembic>=1.13.1`, and `psycopg2-binary>=2.9.9`.
+   - `backend/app/core/config.py`: Removed `MONGODB_URI` / `MONGODB_DB_NAME` / `active_mongo_uri`; added `normalize_database_url` and `active_database_url` normalizing `postgres://` → `postgresql+psycopg2://` and automatically enforcing `sslmode=require` for `*.postgres.database.azure.com`.
+   - `backend/app/db/database.py`: Built resilient SQLAlchemy engine (`pool_pre_ping=True`, `pool_size=10`, `max_overflow=20`, `pool_recycle=1800`, `StaticPool` for `:memory:` SQLite in tests) + `ping_db()` + `db_health_status()`.
+   - `render.yaml` & `.github/workflows/ci.yml`: Replaced MongoDB env/service with PostgreSQL (`DATABASE_URL` / `postgres:16-alpine`).
+2. **Models, Real-Time Bus & App Startup:**
+   - Restored SQLAlchemy ORM models under `backend/app/models/` and updated `Scan.compliance_frameworks` to `JSON().with_variant(JSONB(), "postgresql")`.
+   - Removed `backend/app/db/mongo.py` and `backend/app/db/repositories.py`.
+   - Replaced MongoDB Change Streams in `backend/app/db/realtime.py` with `RealtimePostgresBus` (PostgreSQL `LISTEN/NOTIFY` + in-process SSE broadcast + SQLite fallback).
+   - Updated `backend/app/main.py` lifespan, `/health` (`db_backend`, `db_mode`, `db_ssl`, `db_latency_ms`), and `OperationalError` 503 handler.
+3. **Services & Endpoints (with GitHub Import Preserved):**
+   - Migrated `deps.py`, services (`user_service.py`, `oauth.py`, `notification_service.py`, `demo_seeder.py`, `engines/*`, `scanners/darkweb_scanner.py`), and all `api/v1/endpoints/*` to SQLAlchemy `Session`.
+   - Preserved `_get_clerk_github_token`, `_create_git_askpass_helper` private repo cloning, and `github_webhook` in `backend/app/api/v1/endpoints/projects.py`.
+4. **Tests:**
+   - Updated `conftest.py`, `test_pentagi_and_security.py`, and `test_github_import.py`; replaced `test_mongodb_migration.py` with `test_azure_postgres_migration.py`.
 
 ## Verification Results
-- `cd backend; python -m pytest tests/test_github_import.py tests/test_mongodb_migration.py tests/test_pentagi_and_security.py -q` → **16 passed in 15.57s**.
-- `cd frontend; npx tsc --noEmit` → **0 errors** in `frontend/src/app/projects/page.tsx` and `frontend/src/lib/api.ts` (pre-existing TypeScript errors remain in unrelated files such as `blog/page.tsx`, `heatmap/page.tsx`, `temp.tsx`).
+- `cd backend; python -m pytest -q` → **170 passed in 15.88s**.
+- `rg -n "pymongo|mongomock|MONGODB_URI" backend/` → **0 matches**.
 
 ## Review Pass
-- **Blocker:** None in code. (Note: Live Render environment still requires `MONGODB_URI`, `ENV=production`, `CLERK_SECRET_KEY`, and `CLERK_JWKS_URL` configured in Render Dashboard for production DB & Clerk auth to initialize.)
+- **Blocker:** None.
 - **Major:** None.
 - **Minor:** None.
-- **Nit:** On `projects/page.tsx`, if `createProject` succeeds and `triggerProjectWebhook` fails transiently, the project is created and the user sees the error in the modal; a manual "Rescan Repo" button on `/projects/[id]` could be added in a future polish pass if desired.
-
-## Manual Validation Steps (After Pushing & Setting Render Env Vars)
-1. Confirm `GET https://final-sentinelnexus-clerkoauth.onrender.com/health` returns `200` with `"db":"ok"` and `"env":"production"`.
-2. Open `/projects` → **+ New Project** → **GitHub** tab: verify your GitHub repositories load (or click **Connect GitHub** if not yet linked in Clerk).
-3. Select a repository (public or private) and click **Import**: verify the project is created and a SAST scan appears under `/projects/[id]` / `/scans`.
+- **Nit:** On Render, replace `MONGODB_URI` / `MONGODB_DB_NAME` in your Render Environment with `DATABASE_URL` pointing to your Azure Database for PostgreSQL Flexible Server (`postgresql://USER:PASS@SERVER.postgres.database.azure.com:5432/sentinel_nexus?sslmode=require`), and allow Azure services / Render in Azure PostgreSQL Networking firewall rules.

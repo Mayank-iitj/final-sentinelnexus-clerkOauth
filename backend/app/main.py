@@ -20,13 +20,13 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
-from pymongo.errors import PyMongoError
+from sqlalchemy.exc import OperationalError
 
 from app.api.v1.api import api_router
 from app.middleware.security_middleware import SecurityMiddleware
 from app.core.config import get_settings
 from app.core.rate_limit import mark_limiter_ready, reset_limiter_ready
-from app.db.mongo import mongo_manager
+from app.db.database import db_health_status, engine, init_db_tables, ping_db
 from app.db.realtime import realtime_bus
 
 settings = get_settings()
@@ -209,16 +209,20 @@ def create_app() -> FastAPI:
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """Modern FastAPI lifespan managing MongoDB pool/watchdog, Change Streams, and Redis."""
+    """Modern FastAPI lifespan managing Azure PostgreSQL pool, LISTEN/NOTIFY, and Redis."""
     # ── Startup ────────────────────────────────────────────────────────────────
     try:
-        db = mongo_manager.connect()
-        mongo_manager.start_watchdog(interval_s=15.0)
-        realtime_bus.start_change_stream(db)
-        logger.info(f"MongoDB connected ({mongo_manager.health_status()['mode']}) with keepalive watchdog")
-    except Exception as mongo_err:
-        logger.warning(f"MongoDB startup connect failed (watchdog will retry): {str(mongo_err).splitlines()[0]}")
-        mongo_manager.start_watchdog(interval_s=15.0)
+        import importlib
+        importlib.import_module("app.models")
+        if ping_db():
+            init_db_tables()
+            realtime_bus.start_listener(settings.active_database_url)
+            st = db_health_status()
+            logger.info(f"Database connected ({st['mode']}, ssl={st['ssl_enforced']})")
+        else:
+            logger.warning("Database startup ping failed; will retry on requests")
+    except Exception as db_err:
+        logger.warning(f"Database startup init failed: {str(db_err).splitlines()[0]}")
 
     try:
         redis: Redis = redis_from_url(
@@ -272,7 +276,7 @@ async def _lifespan(app: FastAPI):
         app.state.redis = None
 
     try:
-        mongo_manager.close()
+        engine.dispose()
     except Exception:
         pass
 
@@ -333,9 +337,9 @@ def create_app() -> FastAPI:
         db_ok = True
         redis_ok = True
 
-        # DB — critical (MongoDB ping).
-        db_ok = mongo_manager.ping()
-        db_st = mongo_manager.health_status()
+        # DB — critical (Azure PostgreSQL / SQLite ping).
+        db_st = db_health_status()
+        db_ok = bool(db_st["connected"])
         db = "ok" if db_ok else "error"
 
         # Redis — non-critical.
@@ -365,8 +369,9 @@ def create_app() -> FastAPI:
             content={
                 "status": status_str,
                 "db": db,
-                "db_backend": "mongodb",
+                "db_backend": db_st["backend"],
                 "db_mode": db_st["mode"],
+                "db_ssl": db_st["ssl_enforced"],
                 "db_latency_ms": db_st["latency_ms"],
                 "redis": redis_status,
                 "llm": llm,
@@ -397,9 +402,9 @@ def create_app() -> FastAPI:
             }
         )
 
-    @app.exception_handler(PyMongoError)
-    async def db_operational_exception_handler(request: Request, exc: PyMongoError):
-        logger.error(f"MongoDB connectivity error on {request.url.path}: {type(exc).__name__}")
+    @app.exception_handler(OperationalError)
+    async def db_operational_exception_handler(request: Request, exc: OperationalError):
+        logger.error(f"Database connectivity error on {request.url.path}: {type(exc).__name__}")
         return JSONResponse(
             status_code=503,
             content={"detail": "Database service temporarily unavailable", "status_code": 503},

@@ -68,7 +68,7 @@ const nextConfig = {
               "object-src 'none';",
               "base-uri 'self';",
               "frame-ancestors 'none';",
-              "form-action 'self' https://test.payu.in https://secure.payu.in;",
+              "form-action 'self' https:;",
             ].join(" "),
           },
         ],

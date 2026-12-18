@@ -20,10 +20,9 @@ class Settings(BaseSettings):
     ENV: str = "development"  # development|staging|production
     DEBUG: bool = True
 
-    # Database / Redis
+    # Database / Redis (Azure Database for PostgreSQL Flexible Server)
     DATABASE_URL: str = ""
-    MONGODB_URI: str = ""
-    MONGODB_DB_NAME: str = "sentinel_nexus"
+    AZURE_POSTGRES_URL: str = ""
     REDIS_URL: str
 
     # Security / JWT
@@ -126,13 +125,27 @@ class Settings(BaseSettings):
     FRONTEND_BASE_URL: str = "http://localhost:3000"
     BACKEND_BASE_URL: str = "http://localhost:8000"
 
+    @staticmethod
+    def normalize_database_url(raw_url: str, *, is_production: bool = False) -> str:
+        url = (raw_url or "").strip()
+        if not url:
+            return "" if is_production else "sqlite:///./sentinel_nexus.db"
+
+        if url.startswith("postgres://"):
+            url = "postgresql+psycopg2://" + url[len("postgres://") :]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+psycopg2://" + url[len("postgresql://") :]
+
+        # Azure Database for PostgreSQL Flexible Server requires TLS/SSL
+        if ".postgres.database.azure.com" in url.lower() and "sslmode=" not in url.lower():
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}sslmode=require"
+        return url
+
     @property
-    def active_mongo_uri(self) -> str:
-        if self.MONGODB_URI and self.MONGODB_URI.strip():
-            return self.MONGODB_URI.strip()
-        if self.DATABASE_URL and self.DATABASE_URL.strip().startswith(("mongodb://", "mongodb+srv://")):
-            return self.DATABASE_URL.strip()
-        return "" if self.is_production else "mongodb://localhost:27017"
+    def active_database_url(self) -> str:
+        raw = self.DATABASE_URL or self.AZURE_POSTGRES_URL
+        return self.normalize_database_url(raw, is_production=self.is_production)
 
     @property
     def is_production(self) -> bool:
@@ -148,8 +161,8 @@ class Settings(BaseSettings):
         if not self.is_production:
             return
         missing = []
-        if not self.active_mongo_uri:
-            missing.append("MONGODB_URI")
+        if not self.active_database_url:
+            missing.append("DATABASE_URL")
         for name in ("SECRET_KEY", "JWT_SECRET_KEY", "FRONTEND_BASE_URL", "BACKEND_BASE_URL"):
             if not getattr(self, name, None):
                 missing.append(name)

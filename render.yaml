@@ -7,11 +7,9 @@ services:
     startCommand: cd backend && gunicorn app.main:app --workers 4 --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:$PORT
     healthCheckPath: /health
     envVars:
-      # MongoDB Atlas connection URI (set in Render Dashboard — never commit secrets)
-      - key: MONGODB_URI
-        value: {{MONGODB_URI}}
-      - key: MONGODB_DB_NAME
-        value: sentinel_nexus
+      # Azure Database for PostgreSQL Flexible Server connection URI (set in Render Dashboard)
+      - key: DATABASE_URL
+        value: {{DATABASE_URL}}
       # External managed Redis (Redis Cloud free tier), not a Render-managed
       # instance. Set the real value in the Render dashboard — never commit it.
       - key: REDIS_URL

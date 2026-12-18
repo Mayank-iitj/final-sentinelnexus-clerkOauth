@@ -1,21 +1,21 @@
 from __future__ import annotations
 
-from typing import Optional
+import asyncio
+import os
+from pathlib import Path
+from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
-from pymongo import DESCENDING
-from pymongo.database import Database
+from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_active_user
 from app.core.rate_limit import safe_rate_limiter
-from app.db.database import get_db, get_db_handle
-from app.db.repositories import count_docs, find_many_docs, find_one_doc, insert_doc, update_one_doc
-from app.models.project import Project
+from app.db.database import get_db
 from app.models.report import Report
 from app.models.scan import Scan
-from app.services.report_service import REPORTS_DIR, generate_report_for_scan
+from app.services.report_service import generate_report_for_scan, REPORTS_DIR
 from app.services.strix_engine.sarif import build_sarif_report
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -44,11 +44,17 @@ def _bg_generate(
     risk_level: str,
     user_name: str,
     project_name: Optional[str],
+    db_url: str,
 ) -> None:
-    """Background task: generate PDF and update MongoDB report document."""
-    db = get_db_handle()
+    """Background task: generate PDF and update DB record."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_engine(db_url, pool_pre_ping=True)
+    Session_ = sessionmaker(bind=engine)
+    db = Session_()
     try:
-        report = find_one_doc(db, "reports", Report, {"id": report_id})
+        report = db.query(Report).filter(Report.id == report_id).first()
         if not report:
             return
 
@@ -62,67 +68,79 @@ def _bg_generate(
             user_name=user_name,
             project_name=project_name,
         )
-        update_one_doc(
-            db,
-            "reports",
-            {"id": report_id},
-            {"status": "ready", "file_path": file_path, "file_size_bytes": size},
-        )
+        report.status = "ready"
+        report.file_path = file_path
+        report.file_size_bytes = size
+        db.commit()
     except Exception as exc:
-        update_one_doc(
-            db,
-            "reports",
-            {"id": report_id},
-            {"status": "error", "error_message": str(exc)[:500]},
-        )
+        report = db.query(Report).filter(Report.id == report_id).first()
+        if report:
+            report.status = "error"
+            report.error_message = str(exc)[:500]
+            db.commit()
+    finally:
+        db.close()
 
 
+# ── POST /reports/generate/{scan_id} ─────────────────────────────────────────
 @router.post("/generate/{scan_id}", response_model=ReportOut, status_code=202, dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
 def generate_report(
     scan_id: str,
     background_tasks: BackgroundTasks,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
     from app.core.subscription import get_user_limits
-
     limits = get_user_limits(user.subscription_tier)
     if not limits.get("pdf", False):
         raise HTTPException(status_code=403, detail="PDF generation is not available on your current plan. Please upgrade to Pro or Enterprise.")
 
-    scan = find_one_doc(db, "scans", Scan, {"id": scan_id, "user_id": user.id})
+    scan = db.query(Scan).filter(Scan.id == scan_id, Scan.user_id == user.id).first()
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
+
     if scan.status != "completed":
         raise HTTPException(status_code=400, detail="Scan has not completed yet")
 
-    existing = find_one_doc(
-        db,
-        "reports",
-        Report,
-        {"scan_id": scan_id, "user_id": user.id, "status": "ready"},
-        sort=[("created_at", DESCENDING)],
+    # Idempotency: return existing ready report for the same scan
+    existing = (
+        db.query(Report)
+        .filter(Report.scan_id == scan_id, Report.user_id == user.id, Report.status == "ready")
+        .order_by(Report.created_at.desc())
+        .first()
     )
     if existing:
         return _report_to_out(existing)
+
+    import json
+    import re as re_std
+    findings_count = scan.finding_count or 0
+    cvss_max = scan.cvss_max_score
 
     report = Report(
         scan_id=scan_id,
         user_id=user.id,
         format="pdf",
         status="generating",
-        finding_count=scan.finding_count or 0,
-        max_cvss=scan.cvss_max_score,
+        finding_count=findings_count,
+        max_cvss=cvss_max,
     )
-    insert_doc(db, "reports", report)
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+
+    from app.core.config import get_settings
+    settings = get_settings()
 
     project_name: Optional[str] = None
     if scan.project_id:
-        proj = find_one_doc(db, "projects", Project, {"id": scan.project_id})
+        from app.models.project import Project
+        proj = db.query(Project).filter(Project.id == scan.project_id).first()
         if proj:
             project_name = proj.name
 
     user_name = user.full_name or user.username or user.email
+
     background_tasks.add_task(
         _bg_generate,
         report_id=report.id,
@@ -134,49 +152,56 @@ def generate_report(
         risk_level=scan.risk_level,
         user_name=user_name,
         project_name=project_name,
+        db_url=settings.DATABASE_URL,
     )
+
     return _report_to_out(report)
 
 
+# ── GET /reports ──────────────────────────────────────────────────────────────
 @router.get("", tags=["reports"])
 def list_reports(
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
     limit: int = 20,
     offset: int = 0,
 ):
-    total = count_docs(db, "reports", {"user_id": user.id})
-    reports = find_many_docs(
-        db,
-        "reports",
-        Report,
-        {"user_id": user.id},
-        sort=[("created_at", DESCENDING)],
-        skip=offset,
-        limit=limit,
+    total = db.query(Report).filter(Report.user_id == user.id).count()
+    reports = (
+        db.query(Report)
+        .filter(Report.user_id == user.id)
+        .order_by(Report.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
     )
-    return {"total": total, "items": [_report_to_out(r) for r in reports]}
+    return {
+        "total": total,
+        "items": [_report_to_out(r) for r in reports],
+    }
 
 
+# ── GET /reports/{id} ─────────────────────────────────────────────────────────
 @router.get("/{report_id}", response_model=ReportOut)
 def get_report(
     report_id: str,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    report = find_one_doc(db, "reports", Report, {"id": report_id, "user_id": user.id})
+    report = db.query(Report).filter(Report.id == report_id, Report.user_id == user.id).first()
     if not report:
         raise HTTPException(status_code=404, detail="Report not found")
     return _report_to_out(report)
 
 
+# ── GET /reports/{id}/download ────────────────────────────────────────────────
 @router.get("/{report_id}/download")
 def download_report(
     report_id: str,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
-    report = find_one_doc(db, "reports", Report, {"id": report_id, "user_id": user.id})
+    report = db.query(Report).filter(Report.id == report_id, Report.user_id == user.id).first()
     if not report:
         raise HTTPException(status_code=404, detail="Report not found")
     if report.status != "ready":
@@ -209,15 +234,17 @@ def _report_to_out(r: Report) -> ReportOut:
     )
 
 
+# ── GET /reports/sarif/{scan_id} ──────────────────────────────────────────────
 @router.get("/sarif/{scan_id}", dependencies=[Depends(safe_rate_limiter(times=30, seconds=60))])
 def export_scan_sarif(
     scan_id: str,
-    db: Database = Depends(get_db),
+    db: Session = Depends(get_db),
     user=Depends(get_current_active_user),
 ):
+    """Export any completed Scan as an OASIS SARIF 2.1.0 + STRIDE document."""
     import json
 
-    scan = find_one_doc(db, "scans", Scan, {"id": scan_id, "user_id": user.id})
+    scan = db.query(Scan).filter(Scan.id == scan_id, Scan.user_id == user.id).first()
     if not scan:
         raise HTTPException(status_code=404, detail="Scan not found")
 

@@ -1,19 +1,18 @@
-"""Notification Service (MongoDB + Real-Time SSE Broadcast)."""
+"""Notification Service (PostgreSQL + Real-Time SSE Broadcast)."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pymongo.database import Database
+from sqlalchemy.orm import Session
 
 from app.db.realtime import realtime_bus
-from app.db.repositories import count_docs, insert_many_docs, update_many_docs
 from app.models.alert import Alert
 
 _SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "none": 0}
 
 
 def create_alerts_from_scan(
-    db: Database,
+    db: Session,
     *,
     scan_id: str,
     user_id: str,
@@ -21,7 +20,7 @@ def create_alerts_from_scan(
     findings: List[Dict[str, Any]],
     threshold_severity: str = "high",
 ) -> int:
-    """Persist Alert documents for findings at or above threshold_severity and push real-time SSE."""
+    """Persist Alert rows for findings at or above threshold_severity and push real-time SSE."""
     threshold = _SEVERITY_ORDER.get(threshold_severity.lower(), 3)
     to_insert: List[Alert] = []
 
@@ -81,7 +80,8 @@ def create_alerts_from_scan(
         )
 
     if to_insert:
-        insert_many_docs(db, "alerts", to_insert)
+        db.add_all(to_insert)
+        db.commit()
         realtime_bus.publish(
             "new_alerts",
             user_id=user_id,
@@ -96,17 +96,22 @@ def create_alerts_from_scan(
     return len(to_insert)
 
 
-def get_unread_count(db: Database, *, user_id: str) -> int:
-    return count_docs(db, "alerts", {"user_id": user_id, "is_read": False})
+def get_unread_count(db: Session, *, user_id: str) -> int:
+    return db.query(Alert).filter(Alert.user_id == user_id, Alert.is_read.is_(False)).count()
 
 
-def mark_all_read(db: Database, *, user_id: str) -> int:
-    """Mark all unread alerts for user as read. Returns documents updated."""
-    updated = update_many_docs(db, "alerts", {"user_id": user_id, "is_read": False}, {"is_read": True})
+def mark_all_read(db: Session, *, user_id: str) -> int:
+    """Mark all unread alerts for user as read. Returns rows updated."""
+    updated = (
+        db.query(Alert)
+        .filter(Alert.user_id == user_id, Alert.is_read.is_(False))
+        .update({"is_read": True}, synchronize_session=False)
+    )
+    db.commit()
     realtime_bus.publish(
         "alerts_read",
         user_id=user_id,
         collection="alerts",
         data={"unread": 0},
     )
-    return updated
+    return int(updated)

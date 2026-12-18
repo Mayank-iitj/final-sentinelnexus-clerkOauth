@@ -14,18 +14,21 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     services:
-      mongo:
-        image: mongo:7
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: sentinel_nexus
         ports:
-          - 27017:27017
+          - 5432:5432
       redis:
         image: redis:7-alpine
         ports:
           - 6379:6379
 
     env:
-      MONGODB_URI: mongodb://localhost:27017/sentinel_nexus
-      MONGODB_DB_NAME: sentinel_nexus
+      DATABASE_URL: postgresql+psycopg2://postgres:ci_postgres_password@localhost:5432/sentinel_nexus
       REDIS_URL: redis://localhost:6379/0
       SECRET_KEY: ci-secret-key
       JWT_SECRET_KEY: ci-jwt-secret-key
