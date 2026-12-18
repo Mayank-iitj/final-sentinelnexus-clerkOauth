@@ -112,34 +112,58 @@ def create_project(
     return _to_out(proj)
 
 
-@router.get("/github/repos", dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
-def list_github_repos(user=Depends(get_current_active_user)):
-    if user.oauth_provider != "clerk" or not user.oauth_provider_id:
-        raise HTTPException(status_code=400, detail="User is not authenticated via Clerk")
+def _get_clerk_github_token(user, *, required: bool = True) -> Optional[str]:
+    """Fetch the user's GitHub OAuth access token from Clerk Backend API."""
+    if getattr(user, "oauth_provider", None) != "clerk" or not getattr(user, "oauth_provider_id", None):
+        if required:
+            raise HTTPException(status_code=400, detail="User is not authenticated via Clerk")
+        return None
     if not settings.CLERK_SECRET_KEY:
-        raise HTTPException(status_code=500, detail="CLERK_SECRET_KEY not configured")
+        if required:
+            raise HTTPException(status_code=500, detail="CLERK_SECRET_KEY not configured")
+        return None
 
     clerk_id = user.oauth_provider_id
     url = f"https://api.clerk.com/v1/users/{clerk_id}/oauth_access_tokens/oauth_github"
     req = urllib.request.Request(url)
     req.add_header("Authorization", f"Bearer {settings.CLERK_SECRET_KEY}")
+    req.add_header("Accept", "application/json")
 
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
             clerk_data = json.loads(response.read().decode())
     except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise HTTPException(status_code=400, detail="GitHub account not connected")
-        raise HTTPException(status_code=500, detail=f"Clerk API error: {e}")
+        if e.code in (400, 404, 422):
+            if required:
+                raise HTTPException(status_code=400, detail="GitHub account not connected")
+            return None
+        if required:
+            raise HTTPException(status_code=502, detail=f"Clerk API error ({e.code})")
+        logger.warning(f"Clerk GitHub token lookup failed with HTTP {e.code}")
+        return None
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Clerk API error: {e}")
+        if required:
+            raise HTTPException(status_code=502, detail=f"Clerk API error: {e}")
+        logger.warning(f"Clerk GitHub token lookup failed: {e}")
+        return None
 
     if not clerk_data:
-        raise HTTPException(status_code=400, detail="GitHub account not connected")
+        if required:
+            raise HTTPException(status_code=400, detail="GitHub account not connected")
+        return None
 
     github_token = clerk_data[0].get("token")
     if not github_token:
-        raise HTTPException(status_code=400, detail="No GitHub access token found")
+        if required:
+            raise HTTPException(status_code=400, detail="No GitHub access token found")
+        return None
+
+    return github_token
+
+
+@router.get("/github/repos", dependencies=[Depends(safe_rate_limiter(times=20, seconds=60))])
+def list_github_repos(user=Depends(get_current_active_user)):
+    github_token = _get_clerk_github_token(user, required=True)
 
     gh_url = "https://api.github.com/user/repos?sort=updated&per_page=100"
     gh_req = urllib.request.Request(gh_url)
@@ -150,8 +174,12 @@ def list_github_repos(user=Depends(get_current_active_user)):
     try:
         with urllib.request.urlopen(gh_req, timeout=10) as response:
             gh_data = json.loads(response.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise HTTPException(status_code=400, detail="GitHub token expired or revoked. Please reconnect GitHub.")
+        raise HTTPException(status_code=502, detail=f"GitHub API error ({e.code})")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"GitHub API error: {e}")
+        raise HTTPException(status_code=502, detail=f"GitHub API error: {e}")
 
     repos = [
         {
@@ -220,10 +248,51 @@ def _persist_project_scan_results(
         create_alerts_from_scan(db, scan_id=scan.id, user_id=proj.owner_id, target=scan.target, findings=findings_dicts)
 
 
-def process_github_webhook(db_factory, project_id: str, github_url: str):
+def _create_git_askpass_helper() -> str:
+    """Create a temporary GIT_ASKPASS script reading SENTINEL_GIT_TOKEN from env."""
+    if os.name == "nt":
+        fd, path = tempfile.mkstemp(prefix="sn_askpass_", suffix=".bat")
+        script = (
+            "@echo off\r\n"
+            "echo %~1 | findstr /I \"Username\" >nul\r\n"
+            "if %errorlevel%==0 (\r\n"
+            "  echo x-access-token\r\n"
+            ") else (\r\n"
+            "  echo %SENTINEL_GIT_TOKEN%\r\n"
+            ")\r\n"
+        )
+    else:
+        fd, path = tempfile.mkstemp(prefix="sn_askpass_", suffix=".sh")
+        script = (
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  *Username*) printf '%s\\n' 'x-access-token' ;;\n"
+            "  *) printf '%s\\n' \"$SENTINEL_GIT_TOKEN\" ;;\n"
+            "esac\n"
+        )
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(script)
+    os.chmod(path, 0o700)
+    return path
+
+
+def process_github_webhook(
+    db_factory,
+    project_id: str,
+    github_url: str,
+    github_token: Optional[str] = None,
+):
     db = db_factory()
+    askpass_path: Optional[str] = None
     try:
         safe_url = _validate_git_clone_url(github_url)
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        if github_token:
+            askpass_path = _create_git_askpass_helper()
+            env["GIT_ASKPASS"] = askpass_path
+            env["SENTINEL_GIT_TOKEN"] = github_token
+
         with tempfile.TemporaryDirectory() as tmpdir:
             subprocess.run(
                 [
@@ -242,6 +311,7 @@ def process_github_webhook(db_factory, project_id: str, github_url: str):
                 check=True,
                 capture_output=True,
                 timeout=45,
+                env=env,
             )
 
             all_findings = []
@@ -272,8 +342,22 @@ def process_github_webhook(db_factory, project_id: str, github_url: str):
                 max_score=max_score,
                 engine_name="github_webhook_sast",
             )
+    except subprocess.CalledProcessError as e:
+        stderr = (e.stderr or b"").decode("utf-8", errors="ignore") if isinstance(e.stderr, bytes) else str(e.stderr or "")
+        if github_token:
+            stderr = stderr.replace(github_token, "***")
+        logger.error(f"GitHub Webhook Clone Error (exit={e.returncode}): {stderr[:300]}")
     except Exception as e:
-        logger.error(f"GitHub Webhook Error: {e}")
+        msg = str(e)
+        if github_token:
+            msg = msg.replace(github_token, "***")
+        logger.error(f"GitHub Webhook Error: {msg}")
+    finally:
+        if askpass_path and os.path.exists(askpass_path):
+            try:
+                os.remove(askpass_path)
+            except OSError:
+                pass
 
 
 @router.post("/{project_id}/webhook", dependencies=[Depends(safe_rate_limiter(times=10, seconds=60))])
@@ -291,8 +375,9 @@ def trigger_project_webhook(
     if not github_url:
         raise HTTPException(status_code=400, detail="Project has no linked GitHub URL")
     safe_url = _validate_git_clone_url(github_url)
+    github_token = _get_clerk_github_token(user, required=False)
 
-    background_tasks.add_task(process_github_webhook, get_db_handle, project_id, safe_url)
+    background_tasks.add_task(process_github_webhook, get_db_handle, project_id, safe_url, github_token)
     return {"status": "accepted", "message": "Repository scan initiated via webhook"}
 
 

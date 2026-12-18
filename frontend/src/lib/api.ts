@@ -432,6 +432,9 @@ export const createProject = (payload: { name: string; description?: string; sou
 export const uploadLocalFiles = (projectId: string, formData: FormData) =>
   api<{status: string, message: string}>(`/projects/${projectId}/upload`, { method: "POST", body: formData });
 
+export const triggerProjectWebhook = (projectId: string) =>
+  api<{ status: string; message: string }>(`/projects/${projectId}/webhook`, { method: "POST" });
+
 export const getProject = (projectId: string) =>
   api<ProjectDetail>(`/projects/${projectId}`);
 

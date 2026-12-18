@@ -128,3 +128,32 @@
   - `cd backend; python -X faulthandler -W default -m pytest -q` -> **165 passed in 47.65s** (exit code 0).
   - `cd frontend; npm run lint` -> **exit code 0**.
   - `cd frontend; npm run build` -> **exit code 0**.
+
+## Step 1: Install `git` in Backend Dockerfiles
+- **Files changed:** `Dockerfile`, `backend/Dockerfile`, `docker/Dockerfile.backend`
+- **What changed:** Added `git` and `ca-certificates` to the runtime `apt-get install` instructions in all three backend Dockerfiles.
+- **Verification:** `rg -n "git" Dockerfile backend/Dockerfile docker/Dockerfile.backend`
+- **Result:** Passed (all 3 Dockerfiles include `git ca-certificates`).
+
+## Step 2: Upgrade Backend GitHub OAuth & Clone/Scan Pipeline
+- **Files changed:** `backend/app/api/v1/endpoints/projects.py`
+- **What changed:**
+  - Extracted `_get_clerk_github_token` handling Clerk OAuth token lookup and 400/404/422 mapping cleanly.
+  - Added `_create_git_askpass_helper` + `GIT_TERMINAL_PROMPT=0` so `process_github_webhook` clones private GitHub repos when a Clerk GitHub token is present without exposing the token in CLI args, logs, or `Scan.target`.
+  - Updated `trigger_project_webhook` to pass the user's GitHub OAuth token when available.
+- **Verification:** `python -m py_compile backend/app/api/v1/endpoints/projects.py`
+- **Result:** Passed.
+
+## Step 3: Wire Frontend GitHub Import & Error Handling
+- **Files changed:** `frontend/src/lib/api.ts`, `frontend/src/app/projects/page.tsx`
+- **What changed:**
+  - Added `triggerProjectWebhook(projectId)` in `frontend/src/lib/api.ts`.
+  - Updated `frontend/src/app/projects/page.tsx` to distinguish "GitHub account not connected" errors from server/network errors (`reposError`) and automatically call `triggerProjectWebhook(proj.project_id)` when importing a GitHub repository.
+- **Verification:** `cd frontend; npx tsc --noEmit` (filtered for `projects/page.tsx` and `lib/api.ts`)
+- **Result:** Zero TypeScript errors in modified files (pre-existing TS errors exist in unrelated files such as `blog/page.tsx`, `heatmap/page.tsx`, `temp.tsx`).
+
+## Step 4: Add Automated Tests & Verify Build
+- **Files changed:** `backend/tests/test_github_import.py`
+- **What changed:** Added unit/integration tests covering `list_github_repos` (200 & 400 not-connected), `trigger_project_webhook` (400 missing URL & 200 queued scan with token), and `process_github_webhook` (`GIT_ASKPASS` private repo clone without token leakage + scan persistence).
+- **Verification:** `cd backend; python -m pytest tests/test_github_import.py tests/test_mongodb_migration.py tests/test_pentagi_and_security.py -q`
+- **Result:** `16 passed in 15.57s`.

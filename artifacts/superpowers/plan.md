@@ -1,2 +1,2 @@
 # Approved Execution Pointer
-See `artifacts/superpowers/mongo_plan.md` for the active real-time & always-up MongoDB migration plan.
+See `artifacts/superpowers/debloat_plan.md` for the active post-login debloat & AI-slop button removal plan.

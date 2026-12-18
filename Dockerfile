@@ -6,9 +6,9 @@ ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-# System deps for psycopg2 and reportlab
+# System deps for psycopg2, reportlab, and git repo cloning
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc libpq-dev && \
+    gcc libpq-dev git ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 # Install Python deps

@@ -1,7 +1,7 @@
 "use client";
 import SpecularButton from '../../components/SpecularButton';
 import { FileCode2, FolderDown } from "lucide-react";
-import { GithubRepo, listGithubRepos } from "../../lib/api";
+import { GithubRepo, listGithubRepos, triggerProjectWebhook } from "../../lib/api";
 
 const GithubIcon = ({ size = 14 }: { size?: number }) => (
   <svg
@@ -47,18 +47,34 @@ function CreateModal({ onClose, onCreate }: { onClose: () => void; onCreate: () 
   const [repos, setRepos] = useState<GithubRepo[]>([]);
   const [reposLoading, setReposLoading] = useState(false);
   const [githubConnected, setGithubConnected] = useState<boolean>(true);
+  const [reposError, setReposError] = useState<string | null>(null);
 
   useEffect(() => {
     if (activeTab === "github") {
       setReposLoading(true);
+      setReposError(null);
       listGithubRepos()
         .then((res) => {
           setRepos(res.items);
           setGithubConnected(true);
         })
         .catch((err) => {
-          console.warn("GitHub fetch error:", err.message);
-          setGithubConnected(false);
+          let detail = err?.message || "Failed to load GitHub repositories";
+          try {
+            const parsed = JSON.parse(detail);
+            if (parsed?.detail) detail = parsed.detail;
+          } catch {
+            // keep raw message
+          }
+          const isNotConnected =
+            /github account not connected|no github access token|github token expired|not authenticated via clerk/i.test(
+              detail
+            );
+          if (isNotConnected) {
+            setGithubConnected(false);
+          } else {
+            setReposError(detail);
+          }
         })
         .finally(() => setReposLoading(false));
     }
@@ -103,7 +119,9 @@ function CreateModal({ onClose, onCreate }: { onClose: () => void; onCreate: () 
         local_path: undefined
       });
 
-      if (activeTab === "local" && localFiles) {
+      if (activeTab === "github") {
+        await triggerProjectWebhook(proj.project_id);
+      } else if (activeTab === "local" && localFiles) {
         const formData = new FormData();
         let addedCount = 0;
         for (let i = 0; i < localFiles.length; i++) {
@@ -177,6 +195,19 @@ function CreateModal({ onClose, onCreate }: { onClose: () => void; onCreate: () 
                 <div className="text-sm text-gray-500 py-4 flex items-center justify-center gap-2">
                   <div className="w-4 h-4 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" />
                   Loading repositories...
+                </div>
+              ) : reposError ? (
+                <div>
+                  <div className="text-xs text-red-300 mb-3 bg-red-900/20 border border-red-500/30 p-3 rounded-lg">
+                    Unable to load GitHub repositories: {reposError}
+                  </div>
+                  <label className="text-xs text-gray-500 block mb-1">Or paste a GitHub Repository URL manually</label>
+                  <input
+                    value={githubUrl}
+                    onChange={(e) => setGithubUrl(e.target.value)}
+                    className="w-full bg-white/[0.06] border border-white/[0.08] rounded-xl px-3 py-2 text-sm text-white outline-none focus:border-emerald-500"
+                    placeholder="https://github.com/username/repo"
+                  />
                 </div>
               ) : githubConnected ? (
                 <div>
